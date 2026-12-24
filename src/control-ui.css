@@ -1,0 +1,369 @@
+/* Match OpenClaw's official sidebar rail glyph size (19px) and active filled icon state */
+.sidebar-rail .nav-item[aria-label="Hearth"] .nav-item__icon > .session-css-icon {
+  width: var(--rail-glyph-size, 19px) !important;
+  height: var(--rail-glyph-size, 19px) !important;
+}
+
+:root[data-openclaw-hearth-mask="1"]
+  .nav-item.nav-item--active[aria-label="Hearth"]
+  .nav-item__icon
+  > .session-css-icon {
+  mask-image: var(--openclaw-hearth-active-mask) !important;
+  -webkit-mask-image: var(--openclaw-hearth-active-mask) !important;
+}
+
+main.content:has(.openclaw-hearth-page) {
+  --content-inline-padding: 0px;
+  padding: 0 !important;
+  overflow: hidden;
+}
+
+openclaw-plugin-page:has(.openclaw-hearth-page),
+openclaw-plugin-page:has(.openclaw-hearth-page) > * {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.openclaw-hearth-page {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  background: var(--bg, var(--surface-base, transparent));
+  color: var(--text, var(--fg, inherit));
+  font-family: inherit;
+}
+
+.openclaw-hearth-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  border: 0;
+  background: transparent;
+}
+
+.openclaw-hearth-page:focus,
+.openclaw-hearth-frame:focus {
+  outline: none;
+}
+
+.openclaw-hearth-center {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px;
+  overflow-y: auto;
+}
+
+.openclaw-hearth-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted, var(--text-muted, #6f6a63));
+  font-size: 13px;
+}
+
+.openclaw-hearth-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-top-color: #d9581a;
+  animation: openclaw-hearth-spin 0.8s linear infinite;
+}
+
+@keyframes openclaw-hearth-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.openclaw-hearth-shell {
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.openclaw-hearth-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 4px 2px;
+}
+
+.openclaw-hearth-mark {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 auto;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, #d9581a 12%, transparent);
+  border: 1px solid color-mix(in srgb, #d9581a 26%, transparent);
+}
+
+.openclaw-hearth-hero-text h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
+.openclaw-hearth-hero-text p {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted, var(--text-muted, #6f6a63));
+}
+
+.openclaw-hearth-alert {
+  padding: 12px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid color-mix(in srgb, #c2410c 32%, transparent);
+  background: color-mix(in srgb, #c2410c 9%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.openclaw-hearth-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.openclaw-hearth-card {
+  border-radius: 14px;
+  border: 1px solid var(--border, color-mix(in srgb, currentColor 13%, transparent));
+  background: var(--card, var(--panel, color-mix(in srgb, currentColor 3%, transparent)));
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.openclaw-hearth-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.openclaw-hearth-card h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.openclaw-hearth-badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #d9581a 14%, transparent);
+  color: #d9581a;
+  white-space: nowrap;
+}
+
+.openclaw-hearth-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted, var(--text-muted, #6f6a63));
+}
+
+.openclaw-hearth-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.openclaw-hearth-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border, color-mix(in srgb, currentColor 18%, transparent));
+  background: var(--bg, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+}
+
+.openclaw-hearth-input:focus {
+  border-color: #d9581a;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #d9581a 22%, transparent);
+}
+
+.openclaw-hearth-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid var(--border, color-mix(in srgb, currentColor 18%, transparent));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.openclaw-hearth-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.openclaw-hearth-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.openclaw-hearth-btn--primary {
+  background: #d9581a;
+  border-color: #d9581a;
+  color: #ffffff;
+}
+
+.openclaw-hearth-btn--primary:hover:not(:disabled) {
+  background: #c24b12;
+  border-color: #c24b12;
+}
+
+.openclaw-hearth-btn--sm {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.openclaw-hearth-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #dc2626;
+}
+
+.openclaw-hearth-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted, var(--text-muted, #6f6a63));
+}
+
+.openclaw-hearth-divider {
+  height: 1px;
+  background: var(--border, color-mix(in srgb, currentColor 11%, transparent));
+  margin: 2px 0;
+}
+
+.openclaw-hearth-code-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border, color-mix(in srgb, currentColor 14%, transparent));
+  background: color-mix(in srgb, currentColor 4%, transparent);
+}
+
+.openclaw-hearth-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.openclaw-hearth-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.openclaw-hearth-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.openclaw-hearth-modal {
+  width: 100%;
+  max-width: 500px;
+  border-radius: 14px;
+  border: 1px solid var(--border, color-mix(in srgb, currentColor 16%, transparent));
+  background: var(--bg, var(--panel, #1b1a18));
+  color: var(--text, var(--fg, #f1eeea));
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+}
+
+.openclaw-hearth-meta-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.openclaw-hearth-meta-list dt {
+  color: var(--muted, var(--text-muted, #8c857b));
+}
+
+.openclaw-hearth-meta-list dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.openclaw-hearth-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 30;
+  max-width: min(520px, calc(100% - 32px));
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: #211f1c;
+  color: #f7f4ef;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}

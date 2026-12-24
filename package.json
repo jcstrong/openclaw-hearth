@@ -1,0 +1,67 @@
+{
+  "name": "openclaw-hearth",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Embed your formal Hearth personal web-app home screen directly in OpenClaw with one-click prompt handoff to new chats.",
+  "author": "jcstrong",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jcstrong/openclaw-hearth"
+  },
+  "homepage": "https://github.com/jcstrong/openclaw-hearth#readme",
+  "bugs": {
+    "url": "https://github.com/jcstrong/openclaw-hearth/issues"
+  },
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "clawhub",
+    "hearth",
+    "home-screen",
+    "dashboard",
+    "self-hosted",
+    "widgets"
+  ],
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.json && openclaw plugins build",
+    "validate": "openclaw plugins validate --json",
+    "test": "node --test test/*.test.mjs",
+    "pack:artifact": "openclaw plugins pack --json"
+  },
+  "files": [
+    "dist",
+    "assets/icon.png",
+    "assets/navigation-icon.svg",
+    "assets/activity.svg",
+    "skills",
+    "openclaw.plugin.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "openclaw": ">=2026.12.11"
+  },
+  "dependencies": {
+    "typebox": "^1.4.10"
+  },
+  "devDependencies": {
+    "openclaw": "^2026.12.11",
+    "esbuild": "0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "controlUi": "./src/control-ui.ts",
+    "compat": {
+      "pluginApi": ">=2026.12.11",
+      "minGatewayVersion": "2026.12.11"
+    },
+    "build": {
+      "openclawVersion": "2026.12.11",
+      "pluginSdkVersion": "2026.12.11"
+    }
+  }
+}

@@ -1,0 +1,1038 @@
+import {
+  defineControlUiPlugin,
+  type ControlUiHost,
+} from "openclaw/plugin-sdk/control-ui";
+import {
+  createFeatureClient,
+  type FeatureClientContract,
+} from "openclaw/plugin-sdk/feature-contract";
+import type { contract } from "./contract.js";
+import "./control-ui.css";
+
+const browserContract = {
+  pluginId: "hearth",
+  operations: {
+    status: { kind: "query" },
+    mint_session: { kind: "action" },
+    connect: { kind: "action" },
+    disconnect: { kind: "action" },
+  },
+} satisfies FeatureClientContract<typeof contract>;
+
+const INSTALL_COMMAND = "curl -fsSL https://gethearth.pages.dev/install.sh | sh";
+const INSTALL_SKILL_PROMPT = [
+  "按这份 Skill 帮我把正式版 Hearth 装好，并接好 MCP：",
+  "Skill 地址：https://gethearth.pages.dev/skill.md",
+  "",
+  "说明：如果当前机器就是 Linux 且支持 systemd --user，可以直接安装在本机（默认监听 7700 端口）；如果需要安装到局域网或 Tailscale 上的另一台 Linux 主机，请按 Skill 中的免密自愈流程引导我完成。安装完成后请告诉我 Hearth 访问地址，我回到 OpenClaw 左侧 Hearth 图标即可直接进入主屏。",
+].join("\n");
+
+const PENDING_DRAFT_TTL_MS = 30_000;
+const AUTO_PIN_STORAGE_KEY = "openclaw-hearth:auto-pinned:v1";
+const ACTIVE_NAV_ICON_MASK = `url("data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" fill-rule="evenodd" d="M2 10.1a3 3 0 0 1 1.06-2.29l7-6a3 3 0 0 1 3.88 0l7 6A3 3 0 0 1 22 10.1V19a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3zM12.1 9.4c-.7 1.15-1.2 2.45-.88 4-.63-.2-1.13-.8-1.25-1.62-.66.73-1.18 1.63-1.18 2.68a3.2 3.2 0 0 0 6.4 0c0-1.8-1.2-3.4-3.09-5.06z"/></svg>',
+)}")`;
+
+interface SessionSnapshot {
+  ok: boolean;
+  state: "connected" | "not_configured" | "unreachable";
+  proxyUrl: string;
+  targetUrl: string;
+  source: "config" | "saved" | "auto-local" | "none";
+  configuredUrl: string;
+  version: string;
+  displayName: string;
+  hostname: string;
+  error: string;
+  probedLocal: boolean;
+}
+
+interface PendingDraft {
+  sessionKey: string;
+  agentId?: string;
+  text: string;
+  createdAt: number;
+}
+
+function detectHostColorScheme(): "dark" | "light" {
+  try {
+    const el = document.documentElement;
+    const raw =
+      el.dataset.themeMode ||
+      el.dataset.themeResolved ||
+      el.style.colorScheme ||
+      getComputedStyle(el).colorScheme ||
+      "";
+    if (raw === "dark" || raw === "light") return raw;
+    if (raw.includes("dark") && !raw.includes("light")) return "dark";
+    if (raw.includes("light") && !raw.includes("dark")) return "light";
+  } catch {
+    // Fall back to media query
+  }
+  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function readHostPaletteTokens(): Record<string, string> {
+  const tokens: Record<string, string> = {};
+  try {
+    const cs = getComputedStyle(document.documentElement);
+    const pick = (...vars: string[]): string => {
+      for (const name of vars) {
+        const val = cs.getPropertyValue(name).trim();
+        if (val) return val;
+      }
+      return "";
+    };
+    const mapped: Record<string, string> = {
+      canvas: pick("--bg-content", "--bg"),
+      card: pick("--card", "--bg-elevated"),
+      "card-2": pick("--bg-muted", "--bg-hover", "--panel"),
+      menu: pick("--bg-elevated", "--card"),
+      line: pick("--border"),
+      "line-2": pick("--border-strong", "--border-hover"),
+      track: pick("--bg-muted"),
+      t1: pick("--text-strong", "--text"),
+      t2: pick("--muted", "--muted-foreground"),
+      t3: pick("--text-tertiary", "--muted"),
+      accent: pick("--accent"),
+      "accent-soft": pick("--accent-subtle", "--accent-muted"),
+      "on-accent": pick("--accent-foreground"),
+      ok: pick("--ok"),
+      warn: pick("--warn"),
+      bad: pick("--danger", "--error"),
+    };
+    for (const [k, v] of Object.entries(mapped)) {
+      if (v) tokens[k] = v;
+    }
+  } catch {
+    // Ignore computed style errors
+  }
+  return tokens;
+}
+
+function createHearthMarkSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "24");
+  svg.setAttribute("height", "24");
+  svg.setAttribute("aria-hidden", "true");
+
+  const house = document.createElementNS(ns, "path");
+  house.setAttribute(
+    "d",
+    "M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+  );
+  house.setAttribute("fill", "none");
+  house.setAttribute("stroke", "currentColor");
+  house.setAttribute("stroke-width", "2");
+  house.setAttribute("stroke-linecap", "round");
+  house.setAttribute("stroke-linejoin", "round");
+
+  const flame = document.createElementNS(ns, "path");
+  flame.setAttribute(
+    "d",
+    "M12.1 9.8c1.9 1.65 3.1 3.25 3.1 5.05a3.2 3.2 0 0 1-6.4 0c0-1.05.52-1.95 1.18-2.68.12.82.62 1.42 1.25 1.62-.32-1.55.18-2.85.87-3.99z",
+  );
+  flame.setAttribute("fill", "#D9581A");
+
+  svg.append(house, flame);
+  return svg;
+}
+
+function formatSourceLabel(source: SessionSnapshot["source"]): string {
+  switch (source) {
+    case "auto-local":
+      return "自动检测本机";
+    case "saved":
+      return "插件已保存地址";
+    case "config":
+      return "OpenClaw 插件配置";
+    default:
+      return "未配置";
+  }
+}
+
+async function copyFallback(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "-9999px";
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function keysMatch(host: ControlUiHost, a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    const normA = host.sessions.normalizeKey?.(a) ?? a;
+    const normB = host.sessions.normalizeKey?.(b) ?? b;
+    if (normA === normB) return true;
+    if (normA.endsWith(`:${normB}`) || normB.endsWith(`:${normA}`)) return true;
+  } catch {
+    // Fall back to direct check
+  }
+  return a.endsWith(`:${b}`) || b.endsWith(`:${a}`);
+}
+
+export default defineControlUiPlugin({
+  id: browserContract.pluginId,
+  activate(host) {
+    try {
+      document.documentElement.style.setProperty("--openclaw-hearth-active-mask", ACTIVE_NAV_ICON_MASK);
+      document.documentElement.dataset.openclawHearthMask = "1";
+    } catch {
+      // Ignore if DOM is unavailable
+    }
+
+    let pendingDraft: PendingDraft | null = null;
+    let lastKnownTargetUrl = "";
+    let activeController: {
+      reload: () => void;
+      openSettings: () => void;
+      focus: () => void;
+    } | null = null;
+
+    const onNavEntryClick = (event: MouseEvent) => {
+      if (event.button !== 0) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest('.nav-item[aria-label="Hearth"]')) return;
+      if (!activeController) return;
+      const ctrl = activeController;
+      window.requestAnimationFrame(() => {
+        if (activeController === ctrl) {
+          ctrl.focus();
+        }
+      });
+    };
+    document.addEventListener("click", onNavEntryClick);
+
+    const getActivePendingDraft = (): PendingDraft | null => {
+      if (!pendingDraft) return null;
+      if (Date.now() - pendingDraft.createdAt > PENDING_DRAFT_TTL_MS) {
+        pendingDraft = null;
+        return null;
+      }
+      return pendingDraft;
+    };
+
+    const clearPendingDraft = () => {
+      if (!pendingDraft) return;
+      pendingDraft = null;
+      host.ui.invalidate();
+    };
+
+    const openNewChatWithPrompt = async (
+      targetHost: ControlUiHost,
+      prompt: string,
+      onToast?: (msg: string) => void,
+    ): Promise<void> => {
+      const text = prompt.trim();
+      if (!text) return;
+      const agentId = targetHost.agents.selectedId || targetHost.agents.defaultId || undefined;
+
+      try {
+        let sessionKey = "";
+        const created: unknown = await targetHost.sessions.create({
+          ...(agentId ? { agentId } : {}),
+        });
+        if (typeof created === "string") {
+          sessionKey = created.trim();
+        } else if (created && typeof created === "object") {
+          const rec = created as Record<string, unknown>;
+          if (typeof rec.key === "string") sessionKey = rec.key.trim();
+          else if (typeof rec.sessionKey === "string") sessionKey = rec.sessionKey.trim();
+        }
+
+        if (!sessionKey) {
+          const raw = (await targetHost.request("sessions.create", {
+            ...(agentId ? { agentId } : {}),
+          })) as { key?: string } | null;
+          if (typeof raw?.key === "string") {
+            sessionKey = raw.key.trim();
+          }
+        }
+
+        if (!sessionKey) {
+          throw new Error("未能创建新会话");
+        }
+
+        pendingDraft = {
+          sessionKey,
+          agentId,
+          text: prompt,
+          createdAt: Date.now(),
+        };
+        host.ui.invalidate();
+        targetHost.sessions.open({
+          sessionKey,
+          ...(agentId ? { agentId } : {}),
+        });
+      } catch (err) {
+        await copyFallback(prompt);
+        const detail = err instanceof Error ? err.message : String(err);
+        onToast?.(`提示词已复制到剪贴板，但未能自动打开新会话（${detail}）`);
+      }
+    };
+
+    // Hidden composer action that pre-fills the newly opened conversation's input box once.
+    const disposeAction = host.ui.registerAction({
+      id: "hearth-prompt-prefill",
+      label: "填入 Hearth 提示词",
+      placement: "composer",
+      resolve({ sessionKey }) {
+        const draft = getActivePendingDraft();
+        if (!draft || !keysMatch(host, draft.sessionKey, sessionKey)) {
+          return { hidden: true };
+        }
+        return { hidden: false };
+      },
+      attach({ sessionKey, composer }) {
+        const draft = getActivePendingDraft();
+        if (!draft || !composer || !keysMatch(host, draft.sessionKey, sessionKey)) {
+          return;
+        }
+        try {
+          composer.setDraft(draft.text);
+          clearPendingDraft();
+        } catch {
+          // Keep the button visible briefly so the user can click it manually if setDraft failed.
+        }
+      },
+      run({ sessionKey, composer }) {
+        const draft = getActivePendingDraft();
+        if (!draft || !composer || !keysMatch(host, draft.sessionKey, sessionKey)) {
+          return;
+        }
+        composer.setDraft(draft.text);
+        clearPendingDraft();
+      },
+    });
+
+    // Omit `icon` so OpenClaw uses manifest `controlUi.navigationIcon` (assets/navigation-icon.svg).
+    const disposeNav = host.ui.registerNavigation({
+      id: "hearth",
+      label: "Hearth",
+      page: { id: "hearth" },
+      order: 25,
+      get actions() {
+        const items: Array<{
+          id: string;
+          label: string;
+          icon?: string;
+          run: () => void;
+        }> = [
+          {
+            id: "reload",
+            label: "刷新 Hearth",
+            icon: "refreshCw",
+            run: () => {
+              host.navigation.openPage({ id: "hearth" });
+              activeController?.reload();
+            },
+          },
+          {
+            id: "connection",
+            label: "连接设置…",
+            icon: "settings",
+            run: () => {
+              host.navigation.openPage({ id: "hearth" });
+              activeController?.openSettings();
+            },
+          },
+        ];
+        if (lastKnownTargetUrl) {
+          const urlToOpen = lastKnownTargetUrl;
+          items.push({
+            id: "open-external",
+            label: "在新标签页打开 Hearth",
+            icon: "externalLink",
+            run: () => {
+              window.open(urlToOpen, "_blank", "noopener,noreferrer");
+            },
+          });
+        }
+        return items;
+      },
+    });
+
+    // Pin Hearth onto the left sidebar once on first activation so users see the icon
+    // immediately after installation; subsequent manual unpins are permanently respected.
+    try {
+      if (
+        typeof window !== "undefined" &&
+        window.localStorage?.getItem(AUTO_PIN_STORAGE_KEY) !== "1"
+      ) {
+        host.ui.pinNavigation("hearth");
+        window.localStorage?.setItem(AUTO_PIN_STORAGE_KEY, "1");
+      }
+    } catch {
+      // Ignore storage errors; the user can still pin manually from Pages.
+    }
+
+    const disposePage = host.ui.registerPage({
+      id: "hearth",
+      label: "Hearth",
+      mount(container, context) {
+        const feature = createFeatureClient<typeof contract>(browserContract, context.host);
+        const root = document.createElement("section");
+        root.className = "openclaw-hearth-page";
+        root.tabIndex = -1;
+        container.append(root);
+
+        let snapshot: SessionSnapshot | null = null;
+        let loading = true;
+        let loadError = "";
+        let settingsModalOpen = false;
+        let activeFrame: HTMLIFrameElement | null = null;
+        let toastTimer: number | null = null;
+        let toastEl: HTMLDivElement | null = null;
+        let isPresented = context.presented !== false;
+        let pendingAutoFocus = isPresented;
+        let focusRafId: number | null = null;
+
+        const canAutoTransferFocus = (): boolean => {
+          const active = document.activeElement;
+          if (!active || active === document.body || active === document.documentElement) {
+            return true;
+          }
+          if (root.contains(active)) return true;
+          return active instanceof Element && Boolean(active.closest('.nav-item[aria-label="Hearth"]'));
+        };
+
+        const focusPlugin = (options?: { force?: boolean }) => {
+          if (context.signal.aborted || !isPresented) return;
+          if (!options?.force && !canAutoTransferFocus()) return;
+          try {
+            if (settingsModalOpen) {
+              const modalTarget =
+                root.querySelector<HTMLElement>(".openclaw-hearth-modal .openclaw-hearth-input") ??
+                root.querySelector<HTMLElement>(".openclaw-hearth-modal") ??
+                root;
+              modalTarget.focus({ preventScroll: true });
+              return;
+            }
+            if (activeFrame && activeFrame.isConnected) {
+              activeFrame.focus({ preventScroll: true });
+              activeFrame.contentWindow?.focus();
+              return;
+            }
+            const onboardingInput = root.querySelector<HTMLElement>(".openclaw-hearth-input");
+            if (onboardingInput) {
+              onboardingInput.focus({ preventScroll: true });
+              return;
+            }
+            root.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus errors
+          }
+        };
+
+        const scheduleFocus = (options?: { force?: boolean }) => {
+          focusPlugin(options);
+          if (focusRafId !== null) {
+            window.cancelAnimationFrame(focusRafId);
+          }
+          focusRafId = window.requestAnimationFrame(() => {
+            focusRafId = null;
+            focusPlugin(options);
+          });
+        };
+
+        const showToast = (message: string) => {
+          if (context.signal.aborted) return;
+          if (toastTimer !== null) {
+            window.clearTimeout(toastTimer);
+            toastTimer = null;
+          }
+          if (!toastEl) {
+            toastEl = document.createElement("div");
+            toastEl.className = "openclaw-hearth-toast";
+            toastEl.setAttribute("role", "status");
+            root.append(toastEl);
+          }
+          toastEl.textContent = message;
+          toastTimer = window.setTimeout(() => {
+            toastEl?.remove();
+            toastEl = null;
+            toastTimer = null;
+          }, 4000);
+        };
+
+        const renderLoading = (label = "正在检测本机或已配置的 Hearth…") => {
+          activeFrame = null;
+          root.replaceChildren();
+          const center = document.createElement("div");
+          center.className = "openclaw-hearth-center";
+          const box = document.createElement("div");
+          box.className = "openclaw-hearth-loading";
+          const spinner = document.createElement("div");
+          spinner.className = "openclaw-hearth-spinner";
+          const text = document.createElement("span");
+          text.textContent = label;
+          box.append(spinner, text);
+          center.append(box);
+          root.append(center);
+        };
+
+        const renderSettingsModal = () => {
+          const existing = root.querySelector(".openclaw-hearth-modal-backdrop");
+          existing?.remove();
+          if (!settingsModalOpen || !snapshot) return;
+
+          const backdrop = document.createElement("div");
+          backdrop.className = "openclaw-hearth-modal-backdrop";
+          backdrop.addEventListener("click", (ev) => {
+            if (ev.target === backdrop) {
+              settingsModalOpen = false;
+              backdrop.remove();
+            }
+          });
+
+          const modal = document.createElement("div");
+          modal.className = "openclaw-hearth-modal";
+          modal.setAttribute("role", "dialog");
+          modal.setAttribute("aria-label", "Hearth 连接设置");
+
+          const title = document.createElement("h2");
+          title.textContent = "Hearth 连接设置";
+          title.style.margin = "0";
+          title.style.fontSize = "16px";
+
+          const dl = document.createElement("dl");
+          dl.className = "openclaw-hearth-meta-list";
+          const addMeta = (k: string, v: string) => {
+            const dt = document.createElement("dt");
+            dt.textContent = k;
+            const dd = document.createElement("dd");
+            dd.textContent = v || "—";
+            dl.append(dt, dd);
+          };
+          addMeta("当前地址", snapshot.targetUrl);
+          addMeta("连接方式", formatSourceLabel(snapshot.source));
+          addMeta("实例名称", snapshot.displayName);
+          addMeta("版本", snapshot.version);
+
+          const form = document.createElement("form");
+          form.className = "openclaw-hearth-form";
+          const input = document.createElement("input");
+          input.type = "url";
+          input.className = "openclaw-hearth-input";
+          input.placeholder = "http://127.0.0.1:7700";
+          input.value = snapshot.targetUrl || snapshot.configuredUrl || "http://127.0.0.1:7700";
+          input.setAttribute("aria-label", "新的 Hearth 地址");
+
+          const submitBtn = document.createElement("button");
+          submitBtn.type = "submit";
+          submitBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
+          submitBtn.textContent = "切换并连接";
+
+          const errEl = document.createElement("p");
+          errEl.className = "openclaw-hearth-error";
+          errEl.hidden = true;
+
+          form.append(input, submitBtn);
+          form.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            errEl.hidden = true;
+            submitBtn.disabled = true;
+            submitBtn.textContent = "连接中…";
+            try {
+              const next = (await feature.invoke("connect", {
+                url: input.value.trim(),
+              })) as SessionSnapshot;
+              if (context.signal.aborted) return;
+              snapshot = next;
+              lastKnownTargetUrl = next.targetUrl;
+              host.ui.invalidate();
+              settingsModalOpen = false;
+              renderCurrent();
+            } catch (err) {
+              if (context.signal.aborted) return;
+              errEl.textContent = err instanceof Error ? err.message : String(err);
+              errEl.hidden = false;
+              submitBtn.disabled = false;
+              submitBtn.textContent = "切换并连接";
+            }
+          });
+
+          const actions = document.createElement("div");
+          actions.className = "openclaw-hearth-row-actions";
+
+          if (snapshot.source === "saved") {
+            const resetBtn = document.createElement("button");
+            resetBtn.type = "button";
+            resetBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+            resetBtn.textContent = "断开并恢复自动检测";
+            resetBtn.addEventListener("click", async () => {
+              resetBtn.disabled = true;
+              try {
+                await feature.invoke("disconnect", {});
+                if (context.signal.aborted) return;
+                settingsModalOpen = false;
+                await refreshSession();
+              } catch (err) {
+                if (context.signal.aborted) return;
+                errEl.textContent = err instanceof Error ? err.message : String(err);
+                errEl.hidden = false;
+                resetBtn.disabled = false;
+              }
+            });
+            actions.append(resetBtn);
+          }
+
+          if (snapshot.targetUrl) {
+            const openBtn = document.createElement("button");
+            openBtn.type = "button";
+            openBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+            openBtn.textContent = "在新标签页打开";
+            openBtn.addEventListener("click", () => {
+              window.open(snapshot!.targetUrl, "_blank", "noopener,noreferrer");
+            });
+            actions.append(openBtn);
+          }
+
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+          closeBtn.textContent = "关闭";
+          closeBtn.addEventListener("click", () => {
+            settingsModalOpen = false;
+            backdrop.remove();
+          });
+          actions.append(closeBtn);
+
+          modal.append(title, dl, form, errEl, actions);
+          backdrop.append(modal);
+          root.append(backdrop);
+          try {
+            input.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus errors
+          }
+        };
+
+        const renderOnboarding = () => {
+          activeFrame = null;
+          root.replaceChildren();
+
+          const center = document.createElement("div");
+          center.className = "openclaw-hearth-center";
+          const shell = document.createElement("div");
+          shell.className = "openclaw-hearth-shell";
+
+          // Hero
+          const hero = document.createElement("div");
+          hero.className = "openclaw-hearth-hero";
+          const mark = document.createElement("div");
+          mark.className = "openclaw-hearth-mark";
+          mark.append(createHearthMarkSvg());
+          const heroText = document.createElement("div");
+          heroText.className = "openclaw-hearth-hero-text";
+          const h1 = document.createElement("h1");
+          h1.textContent = "连接或安装 Hearth";
+          const sub = document.createElement("p");
+          sub.textContent =
+            snapshot?.state === "unreachable"
+              ? `已配置的 Hearth（${snapshot.configuredUrl}）当前无法访问。你可以重试连接、更换地址，或重新安装正式版 Hearth。`
+              : "未在 OpenClaw 所在机器的默认端口（http://127.0.0.1:7700）检测到正式版 Hearth。连接已有实例，或直接安装后即可在此进入完整 Hearth 主屏。";
+          heroText.append(h1, sub);
+          hero.append(mark, heroText);
+          shell.append(hero);
+
+          // Unreachable / load error banner
+          const bannerMsg = loadError || snapshot?.error || "";
+          if (bannerMsg) {
+            const alert = document.createElement("div");
+            alert.className = "openclaw-hearth-alert";
+            const msg = document.createElement("div");
+            msg.textContent = bannerMsg;
+            alert.append(msg);
+
+            const alertActions = document.createElement("div");
+            alertActions.className = "openclaw-hearth-alert-actions";
+
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+            retryBtn.textContent = "重试连接";
+            retryBtn.addEventListener("click", () => {
+              void refreshSession();
+            });
+            alertActions.append(retryBtn);
+
+            if (snapshot?.source === "saved") {
+              const clearBtn = document.createElement("button");
+              clearBtn.type = "button";
+              clearBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+              clearBtn.textContent = "清除已保存地址并检测本机";
+              clearBtn.addEventListener("click", async () => {
+                clearBtn.disabled = true;
+                try {
+                  await feature.invoke("disconnect", {});
+                } catch {
+                  // Continue to refresh even if already cleared
+                }
+                if (!context.signal.aborted) {
+                  void refreshSession();
+                }
+              });
+              alertActions.append(clearBtn);
+            }
+
+            alert.append(alertActions);
+            shell.append(alert);
+          }
+
+          // Card 1: Connect to existing Hearth
+          const connectCard = document.createElement("section");
+          connectCard.className = "openclaw-hearth-card";
+          const connectHeader = document.createElement("div");
+          connectHeader.className = "openclaw-hearth-card-header";
+          const connectTitle = document.createElement("h2");
+          connectTitle.textContent = "1. 连接到已有的 Hearth";
+          connectHeader.append(connectTitle);
+
+          const connectDesc = document.createElement("p");
+          connectDesc.className = "openclaw-hearth-desc";
+          connectDesc.textContent =
+            "如果你已在本机其他端口、局域网 Linux 主机或 Tailscale 上运行了正式版 Hearth，输入地址即可直接进入主屏。";
+
+          const form = document.createElement("form");
+          form.className = "openclaw-hearth-form";
+          const urlInput = document.createElement("input");
+          urlInput.type = "text";
+          urlInput.className = "openclaw-hearth-input";
+          urlInput.placeholder = "http://127.0.0.1:7700 或 http://192.168.1.20:7700";
+          urlInput.value = snapshot?.configuredUrl || "http://127.0.0.1:7700";
+          urlInput.setAttribute("aria-label", "Hearth 服务地址");
+
+          const connectBtn = document.createElement("button");
+          connectBtn.type = "submit";
+          connectBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
+          connectBtn.textContent = "连接 Hearth";
+
+          const connectErr = document.createElement("p");
+          connectErr.className = "openclaw-hearth-error";
+          connectErr.hidden = true;
+
+          form.append(urlInput, connectBtn);
+          form.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            connectErr.hidden = true;
+            connectBtn.disabled = true;
+            connectBtn.textContent = "连接中…";
+            try {
+              const next = (await feature.invoke("connect", {
+                url: urlInput.value.trim(),
+              })) as SessionSnapshot;
+              if (context.signal.aborted) return;
+              snapshot = next;
+              loadError = "";
+              lastKnownTargetUrl = next.targetUrl;
+              host.ui.invalidate();
+              renderCurrent();
+            } catch (err) {
+              if (context.signal.aborted) return;
+              connectErr.textContent = err instanceof Error ? err.message : String(err);
+              connectErr.hidden = false;
+              connectBtn.disabled = false;
+              connectBtn.textContent = "连接 Hearth";
+            }
+          });
+
+          const connectHint = document.createElement("p");
+          connectHint.className = "openclaw-hearth-hint";
+          connectHint.textContent =
+            "提示：连接后将经由 OpenClaw Gateway 同源代理加载正式版 Hearth，点主屏内的「复制给 Agent 的提示词」会自动跳到 OpenClaw 新建会话并填好提示词。";
+
+          connectCard.append(connectHeader, connectDesc, form, connectErr, connectHint);
+          shell.append(connectCard);
+
+          // Card 2: Install formal Hearth
+          const installCard = document.createElement("section");
+          installCard.className = "openclaw-hearth-card";
+          const installHeader = document.createElement("div");
+          installHeader.className = "openclaw-hearth-card-header";
+          const installTitle = document.createElement("h2");
+          installTitle.textContent = "2. 还没有安装正式版 Hearth？";
+          const badge = document.createElement("span");
+          badge.className = "openclaw-hearth-badge";
+          badge.textContent = "推荐交给 OpenClaw 安装";
+          installHeader.append(installTitle, badge);
+
+          const installDesc = document.createElement("p");
+          installDesc.className = "openclaw-hearth-desc";
+          installDesc.textContent =
+            "正式版 Hearth 是单个无依赖二进制，面向 Linux（amd64 / arm64，systemd --user），默认监听 7700 端口。你可以一键让 OpenClaw 帮你在本机或远程 Linux 主机完成安装与 MCP 接入：";
+
+          const agentInstallRow = document.createElement("div");
+          agentInstallRow.className = "openclaw-hearth-row-actions";
+
+          const agentInstallBtn = document.createElement("button");
+          agentInstallBtn.type = "button";
+          agentInstallBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
+          agentInstallBtn.textContent = "让 OpenClaw 帮我安装 Hearth";
+          agentInstallBtn.addEventListener("click", () => {
+            void openNewChatWithPrompt(context.host, INSTALL_SKILL_PROMPT, showToast);
+          });
+
+          const recheckBtn = document.createElement("button");
+          recheckBtn.type = "button";
+          recheckBtn.className = "openclaw-hearth-btn";
+          recheckBtn.textContent = "我已安装，重新检测";
+          recheckBtn.addEventListener("click", () => {
+            void refreshSession();
+          });
+
+          agentInstallRow.append(agentInstallBtn, recheckBtn);
+
+          const divider = document.createElement("div");
+          divider.className = "openclaw-hearth-divider";
+
+          const manualLabel = document.createElement("p");
+          manualLabel.className = "openclaw-hearth-hint";
+          manualLabel.textContent = "或者在你的 Linux 主机终端执行一行命令手动安装：";
+
+          const codeRow = document.createElement("div");
+          codeRow.className = "openclaw-hearth-code-row";
+          const code = document.createElement("code");
+          code.className = "openclaw-hearth-code";
+          code.textContent = INSTALL_COMMAND;
+
+          const copyCmdBtn = document.createElement("button");
+          copyCmdBtn.type = "button";
+          copyCmdBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+          copyCmdBtn.textContent = "复制命令";
+          copyCmdBtn.addEventListener("click", async () => {
+            const ok = await copyFallback(INSTALL_COMMAND);
+            copyCmdBtn.textContent = ok ? "已复制" : "复制失败";
+            window.setTimeout(() => {
+              if (!context.signal.aborted) {
+                copyCmdBtn.textContent = "复制命令";
+              }
+            }, 1800);
+          });
+          codeRow.append(code, copyCmdBtn);
+
+          installCard.append(
+            installHeader,
+            installDesc,
+            agentInstallRow,
+            divider,
+            manualLabel,
+            codeRow,
+          );
+          shell.append(installCard);
+
+          center.append(shell);
+          root.append(center);
+          if (pendingAutoFocus) {
+            pendingAutoFocus = false;
+            scheduleFocus();
+          }
+        };
+
+        const postHostThemeToFrame = () => {
+          if (!activeFrame?.contentWindow) return;
+          try {
+            activeFrame.contentWindow.postMessage(
+              {
+                type: "openclaw-hearth:host-theme",
+                scheme: detectHostColorScheme(),
+                tokens: readHostPaletteTokens(),
+              },
+              window.location.origin,
+            );
+          } catch {
+            // Ignore cross-frame timing errors before initial load
+          }
+        };
+
+        const renderConnected = () => {
+          if (!snapshot || !snapshot.ok || !snapshot.proxyUrl) {
+            renderOnboarding();
+            return;
+          }
+          root.replaceChildren();
+          const frame = document.createElement("iframe");
+          frame.className = "openclaw-hearth-frame";
+          frame.tabIndex = -1;
+          frame.src = snapshot.proxyUrl;
+          frame.title = snapshot.displayName || "Hearth";
+          frame.setAttribute("allow", "clipboard-write");
+          frame.setAttribute("referrerpolicy", "no-referrer");
+          frame.addEventListener("load", () => {
+            postHostThemeToFrame();
+            if (!settingsModalOpen && pendingAutoFocus) {
+              pendingAutoFocus = false;
+              scheduleFocus();
+            }
+          });
+          activeFrame = frame;
+          root.append(frame);
+          if (!settingsModalOpen && pendingAutoFocus) {
+            scheduleFocus();
+          }
+          if (settingsModalOpen) {
+            renderSettingsModal();
+          }
+        };
+
+        const renderCurrent = () => {
+          if (context.signal.aborted) return;
+          if (loading) {
+            renderLoading();
+            return;
+          }
+          if (snapshot?.ok && snapshot.proxyUrl) {
+            renderConnected();
+          } else {
+            renderOnboarding();
+          }
+        };
+
+        const refreshSession = async () => {
+          loading = true;
+          loadError = "";
+          renderLoading();
+          try {
+            const next = (await feature.invoke("mint_session", {})) as SessionSnapshot;
+            if (context.signal.aborted) return;
+            snapshot = next;
+            lastKnownTargetUrl = next.ok ? next.targetUrl : "";
+            host.ui.invalidate();
+          } catch (err) {
+            if (context.signal.aborted) return;
+            snapshot = null;
+            loadError = err instanceof Error ? err.message : String(err);
+          } finally {
+            if (!context.signal.aborted) {
+              loading = false;
+              renderCurrent();
+            }
+          }
+        };
+
+        const onWindowMessage = (event: MessageEvent) => {
+          if (context.signal.aborted) return;
+          if (event.origin !== window.location.origin) return;
+          if (!activeFrame || event.source !== activeFrame.contentWindow) return;
+          const data = event.data as { type?: unknown; prompt?: unknown } | null;
+          if (!data || data.type !== "openclaw-hearth:open-prompt") return;
+          if (typeof data.prompt !== "string" || !data.prompt.trim()) return;
+          void openNewChatWithPrompt(context.host, data.prompt, showToast);
+        };
+
+        window.addEventListener("message", onWindowMessage);
+
+        const readThemeSignature = () =>
+          `${detectHostColorScheme()}|${JSON.stringify(readHostPaletteTokens())}`;
+        let lastSyncedSignature = readThemeSignature();
+        const syncThemeIfChanged = () => {
+          const nextSig = readThemeSignature();
+          if (nextSig !== lastSyncedSignature) {
+            lastSyncedSignature = nextSig;
+            postHostThemeToFrame();
+          }
+        };
+        const unsubscribeHost = context.host.subscribe(syncThemeIfChanged);
+        const themeObserver =
+          typeof MutationObserver === "function"
+            ? new MutationObserver(syncThemeIfChanged)
+            : null;
+        themeObserver?.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme-mode", "data-theme-resolved", "data-theme", "style", "class"],
+        });
+
+        activeController = {
+          reload: () => {
+            void refreshSession();
+          },
+          openSettings: () => {
+            if (snapshot?.ok) {
+              settingsModalOpen = true;
+              renderSettingsModal();
+            } else {
+              void refreshSession();
+            }
+          },
+          focus: () => {
+            pendingAutoFocus = true;
+            scheduleFocus({ force: true });
+          },
+        };
+
+        void refreshSession();
+        if (isPresented) {
+          scheduleFocus({ force: true });
+        }
+
+        return {
+          update(nextContext) {
+            const wasPresented = isPresented;
+            isPresented = nextContext.presented !== false;
+            if (!wasPresented && isPresented) {
+              pendingAutoFocus = true;
+              scheduleFocus({ force: true });
+            }
+          },
+          focus() {
+            pendingAutoFocus = true;
+            scheduleFocus({ force: true });
+          },
+          dispose() {
+            if (focusRafId !== null) {
+              window.cancelAnimationFrame(focusRafId);
+              focusRafId = null;
+            }
+            window.removeEventListener("message", onWindowMessage);
+            unsubscribeHost();
+            themeObserver?.disconnect();
+            if (toastTimer !== null) {
+              window.clearTimeout(toastTimer);
+              toastTimer = null;
+            }
+            activeFrame = null;
+            activeController = null;
+            root.remove();
+          },
+        };
+      },
+    });
+
+    return () => {
+      document.removeEventListener("click", onNavEntryClick);
+      try {
+        document.documentElement.style.removeProperty("--openclaw-hearth-active-mask");
+        delete document.documentElement.dataset.openclawHearthMask;
+      } catch {
+        // Ignore cleanup errors
+      }
+      pendingDraft = null;
+      activeController = null;
+      disposePage();
+      disposeNav();
+      disposeAction();
+    };
+  },
+});
