@@ -32,6 +32,12 @@
     "additionalProperties": false,
     "properties": {}
   },
+  "uiHints": {
+    "url": {
+      "label": "Hearth URL",
+      "placeholder": "http://127.0.0.1:7700"
+    }
+  },
   "controlUi": {
     "navigationIcon": "assets/navigation-icon.svg",
     "entry": "dist/control-ui/b5daadc2e779d3d56e255ade30c6c50fe559bd0f88cd30f2b56ce8fbbec5fba3/index.js",

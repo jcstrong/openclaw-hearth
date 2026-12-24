@@ -28,8 +28,9 @@ Right-click the **Hearth** icon in the left sidebar at any time to open **连接
 `openclaw-hearth` resolves your formal Hearth server in this order:
 
 1. Saved connection from the Hearth page UI (`<OPENCLAW_STATE_DIR>/hearth/connection.json`)
-2. `HEARTH_URL` environment variable on the OpenClaw Gateway process (optional)
-3. Automatic local probe at `http://127.0.0.1:7700`
+2. Plugin config `url` (`plugins.entries.hearth.config.url`, optional)
+3. `HEARTH_URL` environment variable on the OpenClaw Gateway process (optional)
+4. Automatic local probe at `http://127.0.0.1:7700`
 
 Right-click the **Hearth** icon in the left sidebar at any time to switch Hearth URLs, restore local auto-detection, reload, or open Hearth in a new browser tab.
 
