@@ -454,6 +454,7 @@ export default defineControlUiPlugin({
         let pendingAutoFocus = isPresented;
         let focusRafId: number | null = null;
         let layoutRafId: number | null = null;
+        let modalKeydownHandler: ((ev: KeyboardEvent) => void) | null = null;
 
         const overlayHost = (): HTMLElement =>
           activePortal && activePortal.portalEl.isConnected ? activePortal.portalEl : root;
@@ -596,7 +597,25 @@ export default defineControlUiPlugin({
           root.append(center);
         };
 
+        const detachModalKeydown = () => {
+          if (modalKeydownHandler) {
+            document.removeEventListener("keydown", modalKeydownHandler, true);
+            modalKeydownHandler = null;
+          }
+        };
+
+        const closeSettingsModal = (restoreFocus = true) => {
+          settingsModalOpen = false;
+          detachModalKeydown();
+          root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
+          activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
+          if (restoreFocus) {
+            scheduleFocus({ force: true });
+          }
+        };
+
         const renderSettingsModal = () => {
+          detachModalKeydown();
           root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
           activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
           if (!settingsModalOpen || !snapshot) return;
@@ -605,8 +624,7 @@ export default defineControlUiPlugin({
           backdrop.className = "openclaw-hearth-modal-backdrop";
           backdrop.addEventListener("click", (ev) => {
             if (ev.target === backdrop) {
-              settingsModalOpen = false;
-              backdrop.remove();
+              closeSettingsModal(true);
             }
           });
 
@@ -670,6 +688,7 @@ export default defineControlUiPlugin({
               lastKnownTargetUrl = next.targetUrl;
               host.ui.invalidate();
               settingsModalOpen = false;
+              detachModalKeydown();
               renderCurrent();
             } catch (err) {
               if (context.signal.aborted) return;
@@ -697,6 +716,7 @@ export default defineControlUiPlugin({
                 activePortal = null;
                 activeFrame = null;
                 settingsModalOpen = false;
+                detachModalKeydown();
                 await refreshSession();
               } catch (err) {
                 if (context.signal.aborted) return;
@@ -724,10 +744,17 @@ export default defineControlUiPlugin({
           closeBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
           closeBtn.textContent = "关闭";
           closeBtn.addEventListener("click", () => {
-            settingsModalOpen = false;
-            backdrop.remove();
+            closeSettingsModal(true);
           });
           actions.append(closeBtn);
+
+          modalKeydownHandler = (ev: KeyboardEvent) => {
+            if (ev.key !== "Escape" || !settingsModalOpen) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeSettingsModal(true);
+          };
+          document.addEventListener("keydown", modalKeydownHandler, true);
 
           modal.append(title, dl, form, errEl, actions);
           backdrop.append(modal);
@@ -1211,6 +1238,7 @@ export default defineControlUiPlugin({
               window.clearTimeout(toastTimer);
               toastTimer = null;
             }
+            detachModalKeydown();
             root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
             activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
             toastEl?.remove();
