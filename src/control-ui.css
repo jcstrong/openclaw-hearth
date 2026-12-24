@@ -54,6 +54,21 @@ openclaw-plugin-page:has(.openclaw-hearth-page) > * {
   background: transparent;
 }
 
+.openclaw-hearth-portal {
+  position: fixed;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--bg, var(--surface-base, transparent));
+  color: var(--text, var(--fg, inherit));
+  font-family: inherit;
+}
+
+.openclaw-hearth-portal[data-parked="1"] {
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+
 .openclaw-hearth-page:focus,
 .openclaw-hearth-frame:focus {
   outline: none;

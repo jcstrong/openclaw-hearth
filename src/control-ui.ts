@@ -7,6 +7,7 @@ import {
   type FeatureClientContract,
 } from "openclaw/plugin-sdk/feature-contract";
 import type { contract } from "./contract.js";
+import { DEFAULT_KEEP_ALIVE_TTL_MS, WarmSessionCache } from "./keep-alive.js";
 import "./control-ui.css";
 
 const browserContract = {
@@ -52,6 +53,27 @@ interface PendingDraft {
   agentId?: string;
   text: string;
   createdAt: number;
+}
+
+interface WarmPortalEntry {
+  snapshot: SessionSnapshot;
+  portalEl: HTMLDivElement;
+  frame: HTMLIFrameElement;
+  loaded: boolean;
+  onFrameLoad?: () => void;
+}
+
+function setPortalParked(portalEl: HTMLDivElement, parked: boolean): void {
+  const inertEl = portalEl as HTMLElement & { inert: boolean };
+  if (parked) {
+    portalEl.dataset.parked = "1";
+    portalEl.setAttribute("aria-hidden", "true");
+    inertEl.inert = true;
+  } else {
+    delete portalEl.dataset.parked;
+    portalEl.removeAttribute("aria-hidden");
+    inertEl.inert = false;
+  }
 }
 
 function detectHostColorScheme(): "dark" | "light" {
@@ -205,11 +227,29 @@ export default defineControlUiPlugin({
 
     let pendingDraft: PendingDraft | null = null;
     let lastKnownTargetUrl = "";
+    let pendingOpenSettings = false;
     let activeController: {
       reload: () => void;
       openSettings: () => void;
       focus: () => void;
     } | null = null;
+
+    const warmCache = new WarmSessionCache<WarmPortalEntry>({
+      ttlMs: DEFAULT_KEEP_ALIVE_TTL_MS,
+      onEvict: (entry) => {
+        entry.onFrameLoad = undefined;
+        entry.portalEl.remove();
+      },
+    });
+
+    let wasGatewayConnected = host.connection.connected;
+    const unsubscribeGateway = host.subscribe(() => {
+      const connected = host.connection.connected;
+      if (wasGatewayConnected && !connected) {
+        warmCache.clear();
+      }
+      wasGatewayConnected = connected;
+    });
 
     const onNavEntryClick = (event: MouseEvent) => {
       if (event.button !== 0) return;
@@ -345,6 +385,7 @@ export default defineControlUiPlugin({
             label: "刷新 Hearth",
             icon: "refreshCw",
             run: () => {
+              warmCache.clear();
               host.navigation.openPage({ id: "hearth" });
               activeController?.reload();
             },
@@ -354,6 +395,9 @@ export default defineControlUiPlugin({
             label: "连接设置…",
             icon: "settings",
             run: () => {
+              if (!activeController) {
+                pendingOpenSettings = true;
+              }
               host.navigation.openPage({ id: "hearth" });
               activeController?.openSettings();
             },
@@ -402,12 +446,64 @@ export default defineControlUiPlugin({
         let loading = true;
         let loadError = "";
         let settingsModalOpen = false;
+        let activePortal: WarmPortalEntry | null = null;
         let activeFrame: HTMLIFrameElement | null = null;
         let toastTimer: number | null = null;
         let toastEl: HTMLDivElement | null = null;
         let isPresented = context.presented !== false;
         let pendingAutoFocus = isPresented;
         let focusRafId: number | null = null;
+        let layoutRafId: number | null = null;
+
+        const overlayHost = (): HTMLElement =>
+          activePortal && activePortal.portalEl.isConnected ? activePortal.portalEl : root;
+
+        const syncPortalLayout = () => {
+          if (!activePortal) return;
+          if (context.signal.aborted || !isPresented || !root.isConnected) {
+            setPortalParked(activePortal.portalEl, true);
+            return;
+          }
+          const rect = root.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) {
+            setPortalParked(activePortal.portalEl, true);
+            return;
+          }
+          const style = activePortal.portalEl.style;
+          style.left = `${rect.left}px`;
+          style.top = `${rect.top}px`;
+          style.width = `${rect.width}px`;
+          style.height = `${rect.height}px`;
+          setPortalParked(activePortal.portalEl, false);
+        };
+
+        const schedulePortalLayout = () => {
+          syncPortalLayout();
+          if (layoutRafId !== null) {
+            window.cancelAnimationFrame(layoutRafId);
+          }
+          layoutRafId = window.requestAnimationFrame(() => {
+            layoutRafId = null;
+            syncPortalLayout();
+          });
+        };
+
+        const layoutObserver =
+          typeof ResizeObserver === "function"
+            ? new ResizeObserver(() => {
+                syncPortalLayout();
+              })
+            : null;
+        layoutObserver?.observe(root);
+        if (document.documentElement) {
+          layoutObserver?.observe(document.documentElement);
+        }
+        const onLayoutEvent = () => {
+          schedulePortalLayout();
+        };
+        window.addEventListener("resize", onLayoutEvent);
+        window.addEventListener("scroll", onLayoutEvent, { capture: true, passive: true });
+        document.addEventListener("transitionend", onLayoutEvent, true);
 
         const canAutoTransferFocus = (): boolean => {
           const active = document.activeElement;
@@ -415,6 +511,7 @@ export default defineControlUiPlugin({
             return true;
           }
           if (root.contains(active)) return true;
+          if (activePortal?.portalEl.contains(active)) return true;
           return active instanceof Element && Boolean(active.closest('.nav-item[aria-label="Hearth"]'));
         };
 
@@ -423,9 +520,10 @@ export default defineControlUiPlugin({
           if (!options?.force && !canAutoTransferFocus()) return;
           try {
             if (settingsModalOpen) {
+              const modalHost = activePortal?.portalEl ?? root;
               const modalTarget =
-                root.querySelector<HTMLElement>(".openclaw-hearth-modal .openclaw-hearth-input") ??
-                root.querySelector<HTMLElement>(".openclaw-hearth-modal") ??
+                modalHost.querySelector<HTMLElement>(".openclaw-hearth-modal .openclaw-hearth-input") ??
+                modalHost.querySelector<HTMLElement>(".openclaw-hearth-modal") ??
                 root;
               modalTarget.focus({ preventScroll: true });
               return;
@@ -463,11 +561,14 @@ export default defineControlUiPlugin({
             window.clearTimeout(toastTimer);
             toastTimer = null;
           }
+          const targetHost = overlayHost();
           if (!toastEl) {
             toastEl = document.createElement("div");
             toastEl.className = "openclaw-hearth-toast";
             toastEl.setAttribute("role", "status");
-            root.append(toastEl);
+          }
+          if (toastEl.parentElement !== targetHost) {
+            targetHost.append(toastEl);
           }
           toastEl.textContent = message;
           toastTimer = window.setTimeout(() => {
@@ -478,6 +579,8 @@ export default defineControlUiPlugin({
         };
 
         const renderLoading = (label = "正在检测本机或已配置的 Hearth…") => {
+          warmCache.clear();
+          activePortal = null;
           activeFrame = null;
           root.replaceChildren();
           const center = document.createElement("div");
@@ -494,8 +597,8 @@ export default defineControlUiPlugin({
         };
 
         const renderSettingsModal = () => {
-          const existing = root.querySelector(".openclaw-hearth-modal-backdrop");
-          existing?.remove();
+          root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
+          activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
           if (!settingsModalOpen || !snapshot) return;
 
           const backdrop = document.createElement("div");
@@ -560,6 +663,9 @@ export default defineControlUiPlugin({
                 url: input.value.trim(),
               })) as SessionSnapshot;
               if (context.signal.aborted) return;
+              warmCache.clear();
+              activePortal = null;
+              activeFrame = null;
               snapshot = next;
               lastKnownTargetUrl = next.targetUrl;
               host.ui.invalidate();
@@ -587,6 +693,9 @@ export default defineControlUiPlugin({
               try {
                 await feature.invoke("disconnect", {});
                 if (context.signal.aborted) return;
+                warmCache.clear();
+                activePortal = null;
+                activeFrame = null;
                 settingsModalOpen = false;
                 await refreshSession();
               } catch (err) {
@@ -622,7 +731,7 @@ export default defineControlUiPlugin({
 
           modal.append(title, dl, form, errEl, actions);
           backdrop.append(modal);
-          root.append(backdrop);
+          overlayHost().append(backdrop);
           try {
             input.focus({ preventScroll: true });
           } catch {
@@ -631,6 +740,8 @@ export default defineControlUiPlugin({
         };
 
         const renderOnboarding = () => {
+          warmCache.clear();
+          activePortal = null;
           activeFrame = null;
           root.replaceChildren();
 
@@ -745,6 +856,9 @@ export default defineControlUiPlugin({
                 url: urlInput.value.trim(),
               })) as SessionSnapshot;
               if (context.signal.aborted) return;
+              warmCache.clear();
+              activePortal = null;
+              activeFrame = null;
               snapshot = next;
               loadError = "";
               lastKnownTargetUrl = next.targetUrl;
@@ -873,6 +987,29 @@ export default defineControlUiPlugin({
             return;
           }
           root.replaceChildren();
+          if (
+            activePortal &&
+            activePortal.snapshot.proxyUrl === snapshot.proxyUrl &&
+            activePortal.portalEl.isConnected
+          ) {
+            activePortal.snapshot = snapshot;
+            activeFrame = activePortal.frame;
+            schedulePortalLayout();
+            postHostThemeToFrame();
+            if (!settingsModalOpen && pendingAutoFocus) {
+              pendingAutoFocus = false;
+              scheduleFocus();
+            }
+            if (settingsModalOpen) {
+              renderSettingsModal();
+            }
+            return;
+          }
+
+          const portalEl = document.createElement("div");
+          portalEl.className = "openclaw-hearth-portal";
+          setPortalParked(portalEl, true);
+
           const frame = document.createElement("iframe");
           frame.className = "openclaw-hearth-frame";
           frame.tabIndex = -1;
@@ -880,15 +1017,32 @@ export default defineControlUiPlugin({
           frame.title = snapshot.displayName || "Hearth";
           frame.setAttribute("allow", "clipboard-write");
           frame.setAttribute("referrerpolicy", "no-referrer");
+
+          const entry: WarmPortalEntry = {
+            snapshot,
+            portalEl,
+            frame,
+            loaded: false,
+            onFrameLoad: () => {
+              postHostThemeToFrame();
+              if (!settingsModalOpen && pendingAutoFocus) {
+                pendingAutoFocus = false;
+                scheduleFocus();
+              }
+            },
+          };
+
           frame.addEventListener("load", () => {
-            postHostThemeToFrame();
-            if (!settingsModalOpen && pendingAutoFocus) {
-              pendingAutoFocus = false;
-              scheduleFocus();
-            }
+            entry.loaded = true;
+            entry.onFrameLoad?.();
           });
+
+          portalEl.append(frame);
+          (document.body ?? root).append(portalEl);
+          warmCache.set(entry);
+          activePortal = entry;
           activeFrame = frame;
-          root.append(frame);
+          schedulePortalLayout();
           if (!settingsModalOpen && pendingAutoFocus) {
             scheduleFocus();
           }
@@ -927,6 +1081,12 @@ export default defineControlUiPlugin({
           } finally {
             if (!context.signal.aborted) {
               loading = false;
+              if (pendingOpenSettings) {
+                pendingOpenSettings = false;
+                if (snapshot?.ok) {
+                  settingsModalOpen = true;
+                }
+              }
               renderCurrent();
             }
           }
@@ -982,16 +1142,47 @@ export default defineControlUiPlugin({
           },
         };
 
-        void refreshSession();
-        if (isPresented) {
-          scheduleFocus({ force: true });
+        const cached = warmCache.claim();
+        if (cached && cached.portalEl.isConnected && cached.snapshot.ok && cached.snapshot.proxyUrl) {
+          snapshot = cached.snapshot;
+          loading = false;
+          loadError = "";
+          lastKnownTargetUrl = cached.snapshot.targetUrl;
+          activePortal = cached;
+          activeFrame = cached.frame;
+          cached.onFrameLoad = () => {
+            postHostThemeToFrame();
+            if (!settingsModalOpen && pendingAutoFocus) {
+              pendingAutoFocus = false;
+              scheduleFocus();
+            }
+          };
+          schedulePortalLayout();
+          postHostThemeToFrame();
+          if (pendingOpenSettings) {
+            pendingOpenSettings = false;
+            settingsModalOpen = true;
+            renderSettingsModal();
+          }
+          if (isPresented && !settingsModalOpen) {
+            pendingAutoFocus = false;
+            scheduleFocus({ force: true });
+          }
+        } else {
+          warmCache.clear();
+          void refreshSession();
+          if (isPresented) {
+            scheduleFocus({ force: true });
+          }
         }
 
         return {
           update(nextContext) {
             const wasPresented = isPresented;
             isPresented = nextContext.presented !== false;
+            schedulePortalLayout();
             if (!wasPresented && isPresented) {
+              postHostThemeToFrame();
               pendingAutoFocus = true;
               scheduleFocus({ force: true });
             }
@@ -1005,12 +1196,30 @@ export default defineControlUiPlugin({
               window.cancelAnimationFrame(focusRafId);
               focusRafId = null;
             }
+            if (layoutRafId !== null) {
+              window.cancelAnimationFrame(layoutRafId);
+              layoutRafId = null;
+            }
+            layoutObserver?.disconnect();
+            window.removeEventListener("resize", onLayoutEvent);
+            window.removeEventListener("scroll", onLayoutEvent, true);
+            document.removeEventListener("transitionend", onLayoutEvent, true);
             window.removeEventListener("message", onWindowMessage);
             unsubscribeHost();
             themeObserver?.disconnect();
             if (toastTimer !== null) {
               window.clearTimeout(toastTimer);
               toastTimer = null;
+            }
+            root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
+            activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
+            toastEl?.remove();
+            toastEl = null;
+            if (activePortal) {
+              activePortal.onFrameLoad = undefined;
+              setPortalParked(activePortal.portalEl, true);
+              warmCache.park();
+              activePortal = null;
             }
             activeFrame = null;
             activeController = null;
@@ -1022,6 +1231,8 @@ export default defineControlUiPlugin({
 
     return () => {
       document.removeEventListener("click", onNavEntryClick);
+      unsubscribeGateway();
+      warmCache.clear();
       try {
         document.documentElement.style.removeProperty("--openclaw-hearth-active-mask");
         delete document.documentElement.dataset.openclawHearthMask;

@@ -25,6 +25,7 @@ import {
   rewriteWidgetText,
 } from "../dist/proxy.js";
 import { renderBridgeScript } from "../dist/bridge-script.js";
+import { DEFAULT_KEEP_ALIVE_TTL_MS, WarmSessionCache } from "../dist/keep-alive.js";
 
 function listenServer(server) {
   return new Promise((resolve) => {
@@ -689,5 +690,109 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       await closeServer(fakeHearth);
       await closeServer(externalSite);
     }
+  });
+});
+
+describe("warm session keep-alive cache", () => {
+  function createFakeClock(initial = 1_000) {
+    let nowMs = initial;
+    let nextId = 1;
+    const timers = new Map();
+    return {
+      now: () => nowMs,
+      setTimer: (fn, ms) => {
+        const id = nextId++;
+        timers.set(id, { fn, at: nowMs + ms });
+        return id;
+      },
+      clearTimer: (id) => {
+        timers.delete(id);
+      },
+      advance: (ms) => {
+        nowMs += ms;
+        for (const [id, entry] of [...timers.entries()]) {
+          if (entry.at <= nowMs) {
+            timers.delete(id);
+            entry.fn();
+          }
+        }
+      },
+      pendingCount: () => timers.size,
+    };
+  }
+
+  it("claims a parked entry within TTL and cancels its eviction timer", () => {
+    const clock = createFakeClock();
+    const evicted = [];
+    const cache = new WarmSessionCache({
+      ttlMs: DEFAULT_KEEP_ALIVE_TTL_MS,
+      onEvict: (v) => evicted.push(v),
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const entry = { id: "session-1" };
+    cache.set(entry);
+    cache.park();
+    assert.equal(clock.pendingCount(), 1);
+
+    clock.advance(DEFAULT_KEEP_ALIVE_TTL_MS - 1_000);
+    assert.equal(cache.claim(), entry);
+    assert.equal(clock.pendingCount(), 0);
+    assert.deepEqual(evicted, []);
+
+    clock.advance(DEFAULT_KEEP_ALIVE_TTL_MS * 2);
+    assert.deepEqual(evicted, []);
+    assert.equal(cache.getActive(), entry);
+  });
+
+  it("evicts a parked entry once TTL elapses", () => {
+    const clock = createFakeClock();
+    const evicted = [];
+    const cache = new WarmSessionCache({
+      ttlMs: 300_000,
+      onEvict: (v) => evicted.push(v),
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const entry = { id: "session-2" };
+    cache.set(entry);
+    cache.park();
+
+    clock.advance(300_000);
+    assert.deepEqual(evicted, [entry]);
+    assert.equal(cache.claim(), null);
+  });
+
+  it("evicts previous value on set() and clear() and cancels pending timers", () => {
+    const clock = createFakeClock();
+    const evicted = [];
+    const cache = new WarmSessionCache({
+      ttlMs: 300_000,
+      onEvict: (v) => evicted.push(v),
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const first = { id: "first" };
+    const second = { id: "second" };
+    cache.set(first);
+    cache.park();
+    assert.equal(clock.pendingCount(), 1);
+
+    cache.set(second);
+    assert.deepEqual(evicted, [first]);
+    assert.equal(clock.pendingCount(), 0);
+
+    cache.park();
+    assert.equal(clock.pendingCount(), 1);
+    cache.clear();
+    assert.deepEqual(evicted, [first, second]);
+    assert.equal(clock.pendingCount(), 0);
+    assert.equal(cache.claim(), null);
   });
 });
