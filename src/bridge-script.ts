@@ -119,23 +119,65 @@ export function renderBridgeScript(sessionBase: string, targetOrigin: string): s
     return raw;
   }
 
+  function isHearthProxyUrl(raw) {
+    if (typeof raw !== 'string' || !raw) return false;
+    try {
+      var u = new URL(raw, window.location.origin);
+      if (u.origin !== window.location.origin) return false;
+      if (u.pathname === BASE) return true;
+      if (u.pathname.indexOf(BASE + '/') !== 0) return false;
+      return u.pathname.indexOf(BASE + '/__ext/') !== 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  var lastSessionExpiredAt = 0;
+  function notifySessionExpired() {
+    var now = Date.now();
+    if (now - lastSessionExpiredAt < 3000) return;
+    lastSessionExpiredAt = now;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: 'openclaw-hearth:session-expired' },
+          window.location.origin
+        );
+      }
+    } catch (_) {}
+  }
+
   // 1. Wrap fetch
   if (typeof window.fetch === 'function') {
     var origFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
+      var targetUrl = '';
+      var promise;
       if (typeof input === 'string') {
-        return origFetch(rewriteUrl(input), init);
-      }
-      if (input instanceof URL) {
-        return origFetch(rewriteUrl(input.href), init);
-      }
-      if (typeof Request !== 'undefined' && input instanceof Request) {
-        var nextUrl = rewriteUrl(input.url);
-        if (nextUrl !== input.url) {
-          return origFetch(new Request(nextUrl, input), init);
+        targetUrl = rewriteUrl(input);
+        promise = origFetch(targetUrl, init);
+      } else if (input instanceof URL) {
+        targetUrl = rewriteUrl(input.href);
+        promise = origFetch(targetUrl, init);
+      } else if (typeof Request !== 'undefined' && input instanceof Request) {
+        targetUrl = rewriteUrl(input.url);
+        if (targetUrl !== input.url) {
+          promise = origFetch(new Request(targetUrl, input), init);
+        } else {
+          promise = origFetch(input, init);
         }
+      } else {
+        promise = origFetch(input, init);
       }
-      return origFetch(input, init);
+      if (targetUrl && isHearthProxyUrl(targetUrl) && promise && typeof promise.then === 'function') {
+        return promise.then(function (res) {
+          if (res && res.status === 401) {
+            notifySessionExpired();
+          }
+          return res;
+        });
+      }
+      return promise;
     };
   }
 
@@ -161,6 +203,15 @@ export function renderBridgeScript(sessionBase: string, targetOrigin: string): s
         args[1] = rewriteUrl(url);
       } else if (url instanceof URL) {
         args[1] = rewriteUrl(url.href);
+      }
+      var finalUrl = typeof args[1] === 'string' ? args[1] : '';
+      if (finalUrl && isHearthProxyUrl(finalUrl) && !this.__openclawHearth401Bound && typeof this.addEventListener === 'function') {
+        this.__openclawHearth401Bound = true;
+        this.addEventListener('load', function () {
+          if (this.status === 401) {
+            notifySessionExpired();
+          }
+        });
       }
       return origXhrOpen.apply(this, args);
     };

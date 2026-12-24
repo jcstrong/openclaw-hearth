@@ -466,6 +466,57 @@ describe("bridge script runtime behavior", () => {
     assert.equal(nativeItemWrites.length, 0);
   });
 
+  it("notifies parent on Hearth proxy 401 with throttle and ignores external 401s", async () => {
+    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
+    const script = renderBridgeScript(base, "http://127.0.0.1:7700");
+
+    const posted = [];
+    const sandboxWindow = {
+      location: {
+        origin: "http://127.0.0.1:18789",
+        protocol: "http:",
+        hostname: "127.0.0.1",
+        port: "18789",
+        pathname: `${base}/`,
+      },
+      parent: {
+        postMessage(msg, targetOrigin) {
+          posted.push({ msg, targetOrigin });
+        },
+      },
+      fetch() {
+        return Promise.resolve({ ok: false, status: 401 });
+      },
+      URL,
+    };
+
+    const ctx = vm.createContext({
+      window: sandboxWindow,
+      navigator: {},
+      document: {},
+      URL,
+      Promise,
+      Date,
+      RegExp,
+      Array,
+      Object,
+      String,
+    });
+    vm.runInContext(script, ctx);
+
+    // External and /__ext/ 401s must NOT trigger session recovery
+    await sandboxWindow.fetch("https://example.com/private");
+    await sandboxWindow.fetch(`${base}/__ext/aHR0cHM6Ly9leGFtLmNvbQ/api/me`);
+    assert.equal(posted.length, 0);
+
+    // Hearth proxy 401 triggers session-expired notification once (second is throttled)
+    await sandboxWindow.fetch("/api/ui/apps");
+    await sandboxWindow.fetch("/api/ui/apps");
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].targetOrigin, "http://127.0.0.1:18789");
+    assert.deepEqual({ type: posted[0].msg.type }, { type: "openclaw-hearth:session-expired" });
+  });
+
   it("syncs prefers-color-scheme matchMedia with OpenClaw host theme messages", () => {
     const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
     const script = renderBridgeScript(base, "http://127.0.0.1:7700");

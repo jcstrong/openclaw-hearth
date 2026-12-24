@@ -1119,12 +1119,25 @@ export default defineControlUiPlugin({
           }
         };
 
+        let lastAutoRecoverAt = 0;
+
         const onWindowMessage = (event: MessageEvent) => {
           if (context.signal.aborted) return;
           if (event.origin !== window.location.origin) return;
           if (!activeFrame || event.source !== activeFrame.contentWindow) return;
           const data = event.data as { type?: unknown; prompt?: unknown } | null;
-          if (!data || data.type !== "openclaw-hearth:open-prompt") return;
+          if (!data) return;
+          if (data.type === "openclaw-hearth:session-expired") {
+            const now = Date.now();
+            if (loading || now - lastAutoRecoverAt < 5000) return;
+            lastAutoRecoverAt = now;
+            warmCache.clear();
+            activePortal = null;
+            activeFrame = null;
+            void refreshSession();
+            return;
+          }
+          if (data.type !== "openclaw-hearth:open-prompt") return;
           if (typeof data.prompt !== "string" || !data.prompt.trim()) return;
           void openNewChatWithPrompt(context.host, data.prompt, showToast);
         };
