@@ -7,6 +7,7 @@ import {
   type FeatureClientContract,
 } from "openclaw/plugin-sdk/feature-contract";
 import type { contract } from "./contract.js";
+import { createTranslator } from "./i18n.js";
 import { DEFAULT_KEEP_ALIVE_TTL_MS, WarmSessionCache } from "./keep-alive.js";
 import "./control-ui.css";
 
@@ -21,12 +22,6 @@ const browserContract = {
 } satisfies FeatureClientContract<typeof contract>;
 
 const INSTALL_COMMAND = "curl -fsSL https://gethearth.pages.dev/install.sh | sh";
-const INSTALL_SKILL_PROMPT = [
-  "按这份 Skill 帮我把正式版 Hearth 装好，并接好 MCP：",
-  "Skill 地址：https://gethearth.pages.dev/skill.md",
-  "",
-  "说明：如果当前机器就是 Linux 且支持 systemd --user，可以直接安装在本机（默认监听 7700 端口）；如果需要安装到局域网或 Tailscale 上的另一台 Linux 主机，请按 Skill 中的免密自愈流程引导我完成。安装完成后请告诉我 Hearth 访问地址，我回到 OpenClaw 左侧 Hearth 图标即可直接进入主屏。",
-].join("\n");
 
 const PENDING_DRAFT_TTL_MS = 30_000;
 const AUTO_PIN_STORAGE_KEY = "openclaw-hearth:auto-pinned:v1";
@@ -162,16 +157,19 @@ function createHearthMarkSvg(): SVGSVGElement {
   return svg;
 }
 
-function formatSourceLabel(source: SessionSnapshot["source"]): string {
+function formatSourceLabel(
+  source: SessionSnapshot["source"],
+  t: ReturnType<typeof createTranslator>,
+): string {
   switch (source) {
     case "auto-local":
-      return "自动检测本机";
+      return t("source.autoLocal");
     case "saved":
-      return "插件已保存地址";
+      return t("source.saved");
     case "config":
-      return "OpenClaw 插件配置";
+      return t("source.config");
     default:
-      return "未配置";
+      return t("source.none");
   }
 }
 
@@ -218,6 +216,7 @@ function keysMatch(host: ControlUiHost, a: string | undefined, b: string | undef
 export default defineControlUiPlugin({
   id: browserContract.pluginId,
   activate(host) {
+    const t = createTranslator(() => host.locale);
     try {
       document.documentElement.style.setProperty("--openclaw-hearth-active-mask", ACTIVE_NAV_ICON_MASK);
       document.documentElement.dataset.openclawHearthMask = "1";
@@ -312,7 +311,7 @@ export default defineControlUiPlugin({
         }
 
         if (!sessionKey) {
-          throw new Error("未能创建新会话");
+          throw new Error(t("chat.createFailed"));
         }
 
         pendingDraft = {
@@ -329,14 +328,14 @@ export default defineControlUiPlugin({
       } catch (err) {
         await copyFallback(prompt);
         const detail = err instanceof Error ? err.message : String(err);
-        onToast?.(`提示词已复制到剪贴板，但未能自动打开新会话（${detail}）`);
+        onToast?.(t("chat.copiedFallback", { detail }));
       }
     };
 
     // Hidden composer action that pre-fills the newly opened conversation's input box once.
     const disposeAction = host.ui.registerAction({
       id: "hearth-prompt-prefill",
-      label: "填入 Hearth 提示词",
+      label: t("action.prefillPrompt"),
       placement: "composer",
       resolve({ sessionKey }) {
         const draft = getActivePendingDraft();
@@ -382,7 +381,7 @@ export default defineControlUiPlugin({
         }> = [
           {
             id: "reload",
-            label: "刷新 Hearth",
+            label: t("nav.reload"),
             icon: "refreshCw",
             run: () => {
               warmCache.clear();
@@ -392,7 +391,7 @@ export default defineControlUiPlugin({
           },
           {
             id: "connection",
-            label: "连接设置…",
+            label: t("nav.connectionSettings"),
             icon: "settings",
             run: () => {
               if (!activeController) {
@@ -407,7 +406,7 @@ export default defineControlUiPlugin({
           const urlToOpen = lastKnownTargetUrl;
           items.push({
             id: "open-external",
-            label: "在新标签页打开 Hearth",
+            label: t("nav.openExternal"),
             icon: "externalLink",
             run: () => {
               window.open(urlToOpen, "_blank", "noopener,noreferrer");
@@ -579,7 +578,7 @@ export default defineControlUiPlugin({
           }, 4000);
         };
 
-        const renderLoading = (label = "正在检测本机或已配置的 Hearth…") => {
+        const renderLoading = (label = t("loading.detecting")) => {
           warmCache.clear();
           activePortal = null;
           activeFrame = null;
@@ -631,10 +630,10 @@ export default defineControlUiPlugin({
           const modal = document.createElement("div");
           modal.className = "openclaw-hearth-modal";
           modal.setAttribute("role", "dialog");
-          modal.setAttribute("aria-label", "Hearth 连接设置");
+          modal.setAttribute("aria-label", t("settings.title"));
 
           const title = document.createElement("h2");
-          title.textContent = "Hearth 连接设置";
+          title.textContent = t("settings.title");
           title.style.margin = "0";
           title.style.fontSize = "16px";
 
@@ -647,10 +646,10 @@ export default defineControlUiPlugin({
             dd.textContent = v || "—";
             dl.append(dt, dd);
           };
-          addMeta("当前地址", snapshot.targetUrl);
-          addMeta("连接方式", formatSourceLabel(snapshot.source));
-          addMeta("实例名称", snapshot.displayName);
-          addMeta("版本", snapshot.version);
+          addMeta(t("settings.currentUrl"), snapshot.targetUrl);
+          addMeta(t("settings.source"), formatSourceLabel(snapshot.source, t));
+          addMeta(t("settings.instanceName"), snapshot.displayName);
+          addMeta(t("settings.version"), snapshot.version);
 
           const form = document.createElement("form");
           form.className = "openclaw-hearth-form";
@@ -659,12 +658,12 @@ export default defineControlUiPlugin({
           input.className = "openclaw-hearth-input";
           input.placeholder = "http://127.0.0.1:7700";
           input.value = snapshot.targetUrl || snapshot.configuredUrl || "http://127.0.0.1:7700";
-          input.setAttribute("aria-label", "新的 Hearth 地址");
+          input.setAttribute("aria-label", t("settings.newUrlAria"));
 
           const submitBtn = document.createElement("button");
           submitBtn.type = "submit";
           submitBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
-          submitBtn.textContent = "切换并连接";
+          submitBtn.textContent = t("settings.switchConnect");
 
           const errEl = document.createElement("p");
           errEl.className = "openclaw-hearth-error";
@@ -675,7 +674,7 @@ export default defineControlUiPlugin({
             ev.preventDefault();
             errEl.hidden = true;
             submitBtn.disabled = true;
-            submitBtn.textContent = "连接中…";
+            submitBtn.textContent = t("settings.connecting");
             try {
               const next = (await feature.invoke("connect", {
                 url: input.value.trim(),
@@ -695,7 +694,7 @@ export default defineControlUiPlugin({
               errEl.textContent = err instanceof Error ? err.message : String(err);
               errEl.hidden = false;
               submitBtn.disabled = false;
-              submitBtn.textContent = "切换并连接";
+              submitBtn.textContent = t("settings.switchConnect");
             }
           });
 
@@ -706,7 +705,7 @@ export default defineControlUiPlugin({
             const resetBtn = document.createElement("button");
             resetBtn.type = "button";
             resetBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-            resetBtn.textContent = "断开并恢复自动检测";
+            resetBtn.textContent = t("settings.resetAutoDetect");
             resetBtn.addEventListener("click", async () => {
               resetBtn.disabled = true;
               try {
@@ -732,7 +731,7 @@ export default defineControlUiPlugin({
             const openBtn = document.createElement("button");
             openBtn.type = "button";
             openBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-            openBtn.textContent = "在新标签页打开";
+            openBtn.textContent = t("settings.openNewTab");
             openBtn.addEventListener("click", () => {
               window.open(snapshot!.targetUrl, "_blank", "noopener,noreferrer");
             });
@@ -742,7 +741,7 @@ export default defineControlUiPlugin({
           const closeBtn = document.createElement("button");
           closeBtn.type = "button";
           closeBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-          closeBtn.textContent = "关闭";
+          closeBtn.textContent = t("settings.close");
           closeBtn.addEventListener("click", () => {
             closeSettingsModal(true);
           });
@@ -786,12 +785,12 @@ export default defineControlUiPlugin({
           const heroText = document.createElement("div");
           heroText.className = "openclaw-hearth-hero-text";
           const h1 = document.createElement("h1");
-          h1.textContent = "连接或安装 Hearth";
+          h1.textContent = t("onboarding.title");
           const sub = document.createElement("p");
           sub.textContent =
             snapshot?.state === "unreachable"
-              ? `已配置的 Hearth（${snapshot.configuredUrl}）当前无法访问。你可以重试连接、更换地址，或重新安装正式版 Hearth。`
-              : "未在 OpenClaw 所在机器的默认端口（http://127.0.0.1:7700）检测到正式版 Hearth。连接已有实例，或直接安装后即可在此进入完整 Hearth 主屏。";
+              ? t("onboarding.subUnreachable", { url: snapshot.configuredUrl })
+              : t("onboarding.subNotConfigured");
           heroText.append(h1, sub);
           hero.append(mark, heroText);
           shell.append(hero);
@@ -811,7 +810,7 @@ export default defineControlUiPlugin({
             const retryBtn = document.createElement("button");
             retryBtn.type = "button";
             retryBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-            retryBtn.textContent = "重试连接";
+            retryBtn.textContent = t("onboarding.retry");
             retryBtn.addEventListener("click", () => {
               void refreshSession();
             });
@@ -821,7 +820,7 @@ export default defineControlUiPlugin({
               const clearBtn = document.createElement("button");
               clearBtn.type = "button";
               clearBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-              clearBtn.textContent = "清除已保存地址并检测本机";
+              clearBtn.textContent = t("onboarding.clearAndDetect");
               clearBtn.addEventListener("click", async () => {
                 clearBtn.disabled = true;
                 try {
@@ -846,27 +845,26 @@ export default defineControlUiPlugin({
           const connectHeader = document.createElement("div");
           connectHeader.className = "openclaw-hearth-card-header";
           const connectTitle = document.createElement("h2");
-          connectTitle.textContent = "1. 连接到已有的 Hearth";
+          connectTitle.textContent = t("onboarding.connectTitle");
           connectHeader.append(connectTitle);
 
           const connectDesc = document.createElement("p");
           connectDesc.className = "openclaw-hearth-desc";
-          connectDesc.textContent =
-            "如果你已在本机其他端口、局域网 Linux 主机或 Tailscale 上运行了正式版 Hearth，输入地址即可直接进入主屏。";
+          connectDesc.textContent = t("onboarding.connectDesc");
 
           const form = document.createElement("form");
           form.className = "openclaw-hearth-form";
           const urlInput = document.createElement("input");
           urlInput.type = "text";
           urlInput.className = "openclaw-hearth-input";
-          urlInput.placeholder = "http://127.0.0.1:7700 或 http://192.168.1.20:7700";
+          urlInput.placeholder = t("onboarding.connectPlaceholder");
           urlInput.value = snapshot?.configuredUrl || "http://127.0.0.1:7700";
-          urlInput.setAttribute("aria-label", "Hearth 服务地址");
+          urlInput.setAttribute("aria-label", t("onboarding.connectUrlAria"));
 
           const connectBtn = document.createElement("button");
           connectBtn.type = "submit";
           connectBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
-          connectBtn.textContent = "连接 Hearth";
+          connectBtn.textContent = t("onboarding.connectBtn");
 
           const connectErr = document.createElement("p");
           connectErr.className = "openclaw-hearth-error";
@@ -877,7 +875,7 @@ export default defineControlUiPlugin({
             ev.preventDefault();
             connectErr.hidden = true;
             connectBtn.disabled = true;
-            connectBtn.textContent = "连接中…";
+            connectBtn.textContent = t("settings.connecting");
             try {
               const next = (await feature.invoke("connect", {
                 url: urlInput.value.trim(),
@@ -896,14 +894,13 @@ export default defineControlUiPlugin({
               connectErr.textContent = err instanceof Error ? err.message : String(err);
               connectErr.hidden = false;
               connectBtn.disabled = false;
-              connectBtn.textContent = "连接 Hearth";
+              connectBtn.textContent = t("onboarding.connectBtn");
             }
           });
 
           const connectHint = document.createElement("p");
           connectHint.className = "openclaw-hearth-hint";
-          connectHint.textContent =
-            "提示：连接后将经由 OpenClaw Gateway 同源代理加载正式版 Hearth，点主屏内的「复制给 Agent 的提示词」会自动跳到 OpenClaw 新建会话并填好提示词。";
+          connectHint.textContent = t("onboarding.connectHint");
 
           connectCard.append(connectHeader, connectDesc, form, connectErr, connectHint);
           shell.append(connectCard);
@@ -914,16 +911,15 @@ export default defineControlUiPlugin({
           const installHeader = document.createElement("div");
           installHeader.className = "openclaw-hearth-card-header";
           const installTitle = document.createElement("h2");
-          installTitle.textContent = "2. 还没有安装正式版 Hearth？";
+          installTitle.textContent = t("onboarding.installTitle");
           const badge = document.createElement("span");
           badge.className = "openclaw-hearth-badge";
-          badge.textContent = "推荐交给 OpenClaw 安装";
+          badge.textContent = t("onboarding.installBadge");
           installHeader.append(installTitle, badge);
 
           const installDesc = document.createElement("p");
           installDesc.className = "openclaw-hearth-desc";
-          installDesc.textContent =
-            "正式版 Hearth 是单个无依赖二进制，面向 Linux（amd64 / arm64，systemd --user），默认监听 7700 端口。你可以一键让 OpenClaw 帮你在本机或远程 Linux 主机完成安装与 MCP 接入：";
+          installDesc.textContent = t("onboarding.installDesc");
 
           const agentInstallRow = document.createElement("div");
           agentInstallRow.className = "openclaw-hearth-row-actions";
@@ -931,15 +927,15 @@ export default defineControlUiPlugin({
           const agentInstallBtn = document.createElement("button");
           agentInstallBtn.type = "button";
           agentInstallBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
-          agentInstallBtn.textContent = "让 OpenClaw 帮我安装 Hearth";
+          agentInstallBtn.textContent = t("onboarding.installWithOpenClaw");
           agentInstallBtn.addEventListener("click", () => {
-            void openNewChatWithPrompt(context.host, INSTALL_SKILL_PROMPT, showToast);
+            void openNewChatWithPrompt(context.host, t("onboarding.installSkillPrompt"), showToast);
           });
 
           const recheckBtn = document.createElement("button");
           recheckBtn.type = "button";
           recheckBtn.className = "openclaw-hearth-btn";
-          recheckBtn.textContent = "我已安装，重新检测";
+          recheckBtn.textContent = t("onboarding.recheck");
           recheckBtn.addEventListener("click", () => {
             void refreshSession();
           });
@@ -951,7 +947,7 @@ export default defineControlUiPlugin({
 
           const manualLabel = document.createElement("p");
           manualLabel.className = "openclaw-hearth-hint";
-          manualLabel.textContent = "或者在你的 Linux 主机终端执行一行命令手动安装：";
+          manualLabel.textContent = t("onboarding.manualLabel");
 
           const codeRow = document.createElement("div");
           codeRow.className = "openclaw-hearth-code-row";
@@ -962,13 +958,13 @@ export default defineControlUiPlugin({
           const copyCmdBtn = document.createElement("button");
           copyCmdBtn.type = "button";
           copyCmdBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
-          copyCmdBtn.textContent = "复制命令";
+          copyCmdBtn.textContent = t("onboarding.copyCmd");
           copyCmdBtn.addEventListener("click", async () => {
             const ok = await copyFallback(INSTALL_COMMAND);
-            copyCmdBtn.textContent = ok ? "已复制" : "复制失败";
+            copyCmdBtn.textContent = ok ? t("onboarding.copied") : t("onboarding.copyFailed");
             window.setTimeout(() => {
               if (!context.signal.aborted) {
-                copyCmdBtn.textContent = "复制命令";
+                copyCmdBtn.textContent = t("onboarding.copyCmd");
               }
             }, 1800);
           });

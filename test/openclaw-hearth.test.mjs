@@ -25,6 +25,7 @@ import {
   rewriteWidgetText,
 } from "../dist/proxy.js";
 import { renderBridgeScript } from "../dist/bridge-script.js";
+import { createTranslator, formatMessage, MESSAGES, resolveHearthLocale } from "../dist/i18n.js";
 import { DEFAULT_KEEP_ALIVE_TTL_MS, WarmSessionCache } from "../dist/keep-alive.js";
 
 function listenServer(server) {
@@ -845,5 +846,40 @@ describe("warm session keep-alive cache", () => {
     assert.deepEqual(evicted, [first, second]);
     assert.equal(clock.pendingCount(), 0);
     assert.equal(cache.claim(), null);
+  });
+});
+
+describe("Control UI i18n", () => {
+  it("resolves zh and en locales from host locale", () => {
+    assert.equal(resolveHearthLocale("zh-CN"), "zh");
+    assert.equal(resolveHearthLocale("zh_TW"), "zh");
+    assert.equal(resolveHearthLocale("zh"), "zh");
+    assert.equal(resolveHearthLocale("en-US"), "en");
+    assert.equal(resolveHearthLocale("ja"), "en");
+  });
+
+  it("keeps zh and en message catalogs complete and interpolates params", () => {
+    const zhKeys = Object.keys(MESSAGES.zh).sort();
+    const enKeys = Object.keys(MESSAGES.en).sort();
+    assert.deepEqual(zhKeys, enKeys);
+    for (const key of zhKeys) {
+      assert.ok(MESSAGES.zh[key].trim().length > 0, `empty zh key: ${key}`);
+      assert.ok(MESSAGES.en[key].trim().length > 0, `empty en key: ${key}`);
+    }
+
+    assert.match(
+      formatMessage("zh", "onboarding.subUnreachable", { url: "http://10.0.0.5:7700" }),
+      /10\.0\.0\.5:7700/,
+    );
+    assert.match(
+      formatMessage("en", "chat.copiedFallback", { detail: "boom" }),
+      /boom/,
+    );
+
+    let currentLocale = "en-US";
+    const t = createTranslator(() => currentLocale);
+    assert.equal(t("nav.reload"), "Reload Hearth");
+    currentLocale = "zh-CN";
+    assert.equal(t("nav.reload"), "刷新 Hearth");
   });
 });
