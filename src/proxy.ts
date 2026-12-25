@@ -3,7 +3,19 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
 import { renderBridgeScript } from "./bridge-script.js";
-import { extractExternalOriginsFromApps, fetchHearthExternalOrigins } from "./connection.js";
+import {
+  describeNetworkError,
+  extractExternalOriginsFromApps,
+  fetchHearthExternalOrigins,
+} from "./connection.js";
+import {
+  DEFAULT_LOCALE,
+  negotiateAcceptLanguage,
+  renderErrorInfo,
+  resolveHearthLocale,
+  type ErrorInfo,
+  type HearthLocale,
+} from "./i18n/index.js";
 
 export const PROXY_ROUTE_PREFIX = "/_openclaw_hearth";
 
@@ -30,6 +42,8 @@ const HOP_BY_HOP_HEADERS = new Set([
 interface ProxySession {
   sid: string;
   targetUrl: string;
+  /** Control UI language tag ("" when unknown); forwarded to Hearth as X-Hearth-Locale. */
+  locale: string;
   createdAt: number;
   lastUsedAt: number;
   allowedExternalOrigins: Set<string>;
@@ -47,13 +61,18 @@ export class ProxySessionStore {
     };
   }
 
-  mint(targetUrl: string, initialExternalOrigins: string[] = []): { sid: string; proxyUrl: string } {
+  mint(
+    targetUrl: string,
+    initialExternalOrigins: string[] = [],
+    locale: string = "",
+  ): { sid: string; proxyUrl: string } {
     this.prune();
     const sid = crypto.randomBytes(16).toString("hex");
     const now = Date.now();
     this.sessions.set(sid, {
       sid,
       targetUrl,
+      locale,
       createdAt: now,
       lastUsedAt: now,
       allowedExternalOrigins: new Set(initialExternalOrigins),
@@ -310,9 +329,10 @@ async function handleExternalEmbedProxy(
     return;
   }
 
+  const locale = requestLocale(req, sess);
   const extOrigin = decodeExternalOrigin(encodedOrigin);
   if (!extOrigin) {
-    respondJson(res, 400, { error: { code: "invalid_origin", message: "Invalid external origin" } });
+    respondProxyError(res, 400, "invalid_origin", {}, locale);
     return;
   }
 
@@ -323,12 +343,7 @@ async function handleExternalEmbedProxy(
     allowed = sessions.isExternalOriginAllowed(sess.sid, extOrigin);
   }
   if (!allowed) {
-    respondJson(res, 403, {
-      error: {
-        code: "origin_not_allowlisted",
-        message: "External origin is not in Hearth's registered app allowlist",
-      },
-    });
+    respondProxyError(res, 403, "origin_not_allowlisted", {}, locale);
     return;
   }
 
@@ -353,7 +368,7 @@ async function handleExternalEmbedProxy(
     try {
       targetUrl = new URL(targetUrlStr);
     } catch {
-      respondJson(res, 502, { error: { code: "bad_upstream", message: "Invalid external URL" } });
+      respondProxyError(res, 502, "bad_upstream", {}, locale);
       return;
     }
 
@@ -415,7 +430,7 @@ async function handleExternalEmbedProxy(
             } catch {
               // Fall through to 502
             }
-            respondJson(res, 502, { error: { code: "redirect_blocked", message: "External redirect blocked" } });
+            respondProxyError(res, 502, "redirect_blocked", {}, locale);
             done();
             return;
           }
@@ -466,12 +481,13 @@ async function handleExternalEmbedProxy(
                 done();
               })
               .catch((err) => {
-                respondJson(res, 502, {
-                  error: {
-                    code: "ext_proxy_error",
-                    message: err instanceof Error ? err.message : "Failed to proxy external page",
-                  },
-                });
+                respondProxyError(
+                  res,
+                  502,
+                  "ext_proxy_error",
+                  proxyErrorDetail(err, "ext_proxy_error"),
+                  locale,
+                );
                 done();
               });
             return;
@@ -494,15 +510,16 @@ async function handleExternalEmbedProxy(
       );
 
       proxyReq.on("timeout", () => {
-        proxyReq.destroy(new Error("Upstream timeout"));
+        proxyReq.destroy(Object.assign(new Error("Upstream timeout"), { code: "ETIMEDOUT" }));
       });
       proxyReq.on("error", (err) => {
-        respondJson(res, 502, {
-          error: {
-            code: "ext_unreachable",
-            message: `无法访问外部站点（${err.message}）`,
-          },
-        });
+        respondProxyError(
+          res,
+          502,
+          "ext_unreachable",
+          { params: { message: networkReason(err, targetUrl.host, locale) } },
+          locale,
+        );
         done();
       });
       req.on("aborted", () => {
@@ -515,6 +532,43 @@ async function handleExternalEmbedProxy(
 
   const targetPath = extRestPath || "/";
   await forward(`${extOrigin}${targetPath}${search}`, 3);
+}
+
+type ProxyErrorDetail = {
+  /** Catalog key under `error.proxy.*`; defaults to the wire `code`. */
+  messageCode?: string;
+  params?: Record<string, string>;
+};
+
+/** Internal failure that already carries a stable, localizable reason. */
+class ProxyResponseError extends Error {
+  constructor(readonly info: ErrorInfo) {
+    super(renderErrorInfo(info, DEFAULT_LOCALE, info.code));
+    this.name = "ProxyResponseError";
+  }
+}
+
+function proxyErrorDetail(err: unknown, fallbackCode: string): ProxyErrorDetail {
+  if (err instanceof ProxyResponseError) {
+    return { messageCode: err.info.code.replace(/^proxy\./, ""), params: err.info.params };
+  }
+  return {
+    messageCode: fallbackCode,
+    params: { message: err instanceof Error ? err.message : String(err) },
+  };
+}
+
+/** Human-readable reason for a failed upstream connection, rendered in the request language. */
+function networkReason(err: unknown, host: string, locale: HearthLocale): string {
+  const fallback = err instanceof Error ? err.message : String(err);
+  const info = describeNetworkError(err as NodeJS.ErrnoException, host);
+  return renderErrorInfo(info, locale, fallback) || fallback;
+}
+
+/** Language of a proxied request: the session's Control UI language, else Accept-Language. */
+function requestLocale(req: IncomingMessage, sess?: ProxySession | null): HearthLocale {
+  if (sess?.locale) return resolveHearthLocale(sess.locale);
+  return negotiateAcceptLanguage(req.headers["accept-language"]);
 }
 
 function isWriteMethod(method: string | undefined): boolean {
@@ -554,11 +608,31 @@ function shouldRewritePath(restPath: string): "main" | "builtin" | "widget" | "n
   return "none";
 }
 
-function respondJson(res: ServerResponse, status: number, payload: unknown): void {
+/**
+ * JSON error body in the request's language. `code` is the stable wire code; the message
+ * comes from the `error.proxy.*` catalog and `Content-Language` names the language used.
+ */
+function respondProxyError(
+  res: ServerResponse,
+  status: number,
+  code: string,
+  detail: ProxyErrorDetail = {},
+  locale: HearthLocale = DEFAULT_LOCALE,
+): void {
   if (res.headersSent) return;
+  const messageCode = detail.messageCode ?? code;
+  const info: ErrorInfo = { code: `proxy.${messageCode}`, params: detail.params };
+  const payload = {
+    error: {
+      code,
+      message: renderErrorInfo(info, locale, messageCode),
+      ...(detail.params ? { params: detail.params } : {}),
+    },
+  };
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Language", locale);
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Length", String(body.byteLength));
   res.end(body);
@@ -571,7 +645,7 @@ function collectResponseBody(upstreamRes: IncomingMessage, maxBytes: number): Pr
     upstreamRes.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error("Upstream response too large to rewrite"));
+        reject(new ProxyResponseError({ code: "proxy.too_large" }));
         upstreamRes.destroy();
         return;
       }
@@ -592,7 +666,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
     try {
       parsed = new URL(rawUrl, "http://localhost");
     } catch {
-      respondJson(res, 400, { error: { code: "bad_request", message: "Invalid request URL" } });
+      respondProxyError(res, 400, "bad_request", {}, requestLocale(req));
       return true;
     }
 
@@ -605,19 +679,20 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
 
     const match = SESSION_PATH_RE.exec(parsed.pathname);
     if (!match) {
-      respondJson(res, 401, { error: { code: "unauthorized", message: "Missing or invalid Hearth proxy session" } });
+      respondProxyError(res, 401, "unauthorized", {}, requestLocale(req));
       return true;
     }
 
     const sid = match[1];
     const sess = sessions.get(sid);
     if (!sess) {
-      respondJson(res, 401, { error: { code: "unauthorized", message: "Hearth proxy session expired" } });
+      respondProxyError(res, 401, "session_expired", {}, requestLocale(req));
       return true;
     }
 
     const sessionBase = `${PROXY_ROUTE_PREFIX}/s/${sid}`;
     const restPath = match[2];
+    const locale = requestLocale(req, sess);
     if (!restPath) {
       res.statusCode = 302;
       res.setHeader("Location", `${sessionBase}/${parsed.search}`);
@@ -633,7 +708,10 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
         res.end();
         return true;
       }
-      const script = Buffer.from(renderBridgeScript(sessionBase, sess.targetUrl), "utf8");
+      const script = Buffer.from(
+        renderBridgeScript(sessionBase, sess.targetUrl, { locale: sess.locale }),
+        "utf8",
+      );
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/javascript; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -661,7 +739,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
     }
 
     if (isWriteMethod(req.method) && !isWriteOriginAllowed(req)) {
-      respondJson(res, 403, { error: { code: "forbidden_origin", message: "Cross-origin write rejected" } });
+      respondProxyError(res, 403, "forbidden_origin", {}, locale);
       return true;
     }
 
@@ -669,7 +747,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
     try {
       upstreamUrl = new URL(`${restPath}${parsed.search}`, sess.targetUrl);
     } catch {
-      respondJson(res, 502, { error: { code: "bad_upstream", message: "Invalid upstream Hearth URL" } });
+      respondProxyError(res, 502, "bad_upstream", {}, locale);
       return true;
     }
 
@@ -690,6 +768,12 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
     }
     outHeaders["host"] = upstreamUrl.host;
     outHeaders["sec-fetch-site"] = "same-origin";
+    // Let the embedded Hearth follow the Control UI language. An X-Hearth-Locale sent by
+    // Hearth's own SPA reflects the language it resolved (including one pinned in Hearth's
+    // settings), so it wins over the session's tag.
+    if (sess.locale && !outHeaders["x-hearth-locale"]) {
+      outHeaders["x-hearth-locale"] = sess.locale;
+    }
     const incomingOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
     if (incomingOrigin === "null") {
       // Preserve opaque origin from sandboxed /w/ widget and preview iframes so Hearth's
@@ -781,9 +865,13 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
                 done();
               })
               .catch(() => {
-                respondJson(res, 502, {
-                  error: { code: "hearth_proxy_error", message: "Failed to read /api/ui/apps" },
-                });
+                respondProxyError(
+                  res,
+                  502,
+                  "hearth_proxy_error",
+                  { messageCode: "apps_read_failed" },
+                  locale,
+                );
                 done();
               });
             return;
@@ -809,12 +897,13 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
                 done();
               })
               .catch((err) => {
-                respondJson(res, 502, {
-                  error: {
-                    code: "hearth_proxy_error",
-                    message: err instanceof Error ? err.message : "Failed to rewrite Hearth response",
-                  },
-                });
+                respondProxyError(
+                  res,
+                  502,
+                  "hearth_proxy_error",
+                  proxyErrorDetail(err, "rewrite_failed"),
+                  locale,
+                );
                 done();
               });
             return;
@@ -857,12 +946,13 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
       );
 
       proxyReq.on("error", (err) => {
-        respondJson(res, 502, {
-          error: {
-            code: "hearth_unreachable",
-            message: `无法连接到 Hearth（${err.message}）`,
-          },
-        });
+        respondProxyError(
+          res,
+          502,
+          "hearth_unreachable",
+          { params: { message: networkReason(err, upstreamUrl.host, locale) } },
+          locale,
+        );
         done();
       });
 

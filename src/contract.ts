@@ -14,6 +14,29 @@ export const HearthSourceSchema = Type.Union([
   Type.Literal("none"),
 ]);
 
+const ErrorParamsSchema = Type.Record(Type.String(), Type.String());
+
+/**
+ * Machine-readable failure shared by every operation output (mirrors `ErrorInfo` in i18n):
+ * a stable `code` plus placeholder values, so each client renders it in its own language.
+ */
+export const HearthErrorInfoSchema = Type.Object(
+  {
+    code: Type.String(),
+    params: Type.Optional(ErrorParamsSchema),
+    cause: Type.Optional(
+      Type.Object(
+        { code: Type.String(), params: Type.Optional(ErrorParamsSchema) },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+/** BCP 47 language tag supplied by the Control UI (`host.locale`). */
+export const HearthLocaleInputSchema = Type.Optional(Type.String({ minLength: 2, maxLength: 35 }));
+
 export const HearthStatusOutputSchema = Type.Object(
   {
     state: HearthStateSchema,
@@ -24,6 +47,7 @@ export const HearthStatusOutputSchema = Type.Object(
     displayName: Type.String(),
     hostname: Type.String(),
     error: Type.String(),
+    errorInfo: Type.Optional(HearthErrorInfoSchema),
     probedLocal: Type.Boolean(),
   },
   { additionalProperties: false },
@@ -41,6 +65,9 @@ export const HearthSessionOutputSchema = Type.Object(
     displayName: Type.String(),
     hostname: Type.String(),
     error: Type.String(),
+    errorInfo: Type.Optional(HearthErrorInfoSchema),
+    /** Language tag bound to this proxy session; empty when the client sent none. */
+    locale: Type.String(),
     probedLocal: Type.Boolean(),
   },
   { additionalProperties: false },
@@ -52,13 +79,13 @@ export const contract = defineFeatureContract({
     status: {
       kind: "query",
       description: "Check whether a formal Hearth server is configured or running locally.",
-      input: Type.Object({}, { additionalProperties: false }),
+      input: Type.Object({ locale: HearthLocaleInputSchema }, { additionalProperties: false }),
       output: HearthStatusOutputSchema,
     },
     mint_session: {
       kind: "action",
       description: "Verify the active Hearth connection and mint a same-origin proxy session URL.",
-      input: Type.Object({}, { additionalProperties: false }),
+      input: Type.Object({ locale: HearthLocaleInputSchema }, { additionalProperties: false }),
       output: HearthSessionOutputSchema,
     },
     connect: {
@@ -67,6 +94,7 @@ export const contract = defineFeatureContract({
       input: Type.Object(
         {
           url: Type.String({ minLength: 1, maxLength: 512 }),
+          locale: HearthLocaleInputSchema,
         },
         { additionalProperties: false },
       ),

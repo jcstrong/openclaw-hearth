@@ -3,16 +3,59 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import {
+  DEFAULT_LOCALE,
+  renderErrorInfo,
+  resolveHearthLocale,
+  type ErrorInfo,
+} from "./i18n/index.js";
 
 export type HearthState = "connected" | "not_configured" | "unreachable";
 export type HearthSource = "config" | "saved" | "auto-local" | "none";
+
+export type HearthUrlErrorCode =
+  | "url.empty"
+  | "url.invalid"
+  | "url.scheme"
+  | "url.noHost"
+  | "url.credentials";
+
+/**
+ * Rejected Hearth URL. Carries a stable `code` so callers can present the reason in the
+ * user's language; `message` is only the default-locale rendering for logs and other clients.
+ */
+export class HearthUrlError extends Error {
+  readonly code: HearthUrlErrorCode;
+
+  constructor(code: HearthUrlErrorCode) {
+    super(renderErrorInfo({ code }, DEFAULT_LOCALE, code));
+    this.name = "HearthUrlError";
+    this.code = code;
+  }
+
+  get info(): ErrorInfo {
+    return { code: this.code };
+  }
+}
+
+/** Type guard that survives bundling (compares `name` rather than class identity). */
+export function isHearthUrlError(err: unknown): err is HearthUrlError {
+  return (
+    err instanceof Error &&
+    err.name === "HearthUrlError" &&
+    typeof (err as Partial<HearthUrlError>).code === "string"
+  );
+}
 
 export interface HearthProbeResult {
   ok: boolean;
   version: string;
   hostname: string;
   displayName: string;
+  /** Default-locale rendering of `errorInfo`, kept for logs and non-UI clients. */
   error: string;
+  /** Stable machine-readable reason; absent on success. */
+  errorInfo?: ErrorInfo;
 }
 
 export interface HearthStatusResult {
@@ -24,6 +67,7 @@ export interface HearthStatusResult {
   displayName: string;
   hostname: string;
   error: string;
+  errorInfo?: ErrorInfo;
   probedLocal: boolean;
 }
 
@@ -37,23 +81,23 @@ export const DEFAULT_LOCAL_HEARTH_URL = "http://127.0.0.1:7700";
 export function normalizeHearthUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error("请输入 Hearth 地址，例如 http://127.0.0.1:7700");
+    throw new HearthUrlError("url.empty");
   }
   const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
   let parsed: URL;
   try {
     parsed = new URL(withScheme);
   } catch {
-    throw new Error("Hearth 地址格式无效，请输入完整的 http:// 或 https:// 地址");
+    throw new HearthUrlError("url.invalid");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("Hearth 地址仅支持 http:// 或 https:// 协议");
+    throw new HearthUrlError("url.scheme");
   }
   if (!parsed.hostname) {
-    throw new Error("Hearth 地址缺少主机名");
+    throw new HearthUrlError("url.noHost");
   }
   if (parsed.username || parsed.password) {
-    throw new Error("Hearth 地址不能包含用户名或密码");
+    throw new HearthUrlError("url.credentials");
   }
   return parsed.origin;
 }
@@ -106,18 +150,84 @@ export function clearSavedHearthUrl(stateDir?: string): void {
   }
 }
 
-function httpGetJson(
-  urlStr: string,
-  timeoutMs: number,
-): Promise<{ status: number; body: Record<string, unknown> | null; error?: string }> {
+interface HttpJsonResult {
+  status: number;
+  body: Record<string, unknown> | null;
+  /** Present only when the request never produced an HTTP response. */
+  failure?: ErrorInfo;
+}
+
+const TLS_ERROR_CODES: ReadonlySet<string> = new Set([
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_UNTRUSTED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "ERR_TLS_HANDSHAKE_TIMEOUT",
+]);
+
+/** A Node connection error, with the peer fields Node attaches to some error codes. */
+type NodeNetworkError = NodeJS.ErrnoException & {
+  address?: string;
+  port?: number | string;
+  hostname?: string;
+};
+
+/** Collapses a Node connection error into a stable, localizable `net.*` failure. */
+export function describeNetworkError(
+  err: NodeNetworkError | null | undefined,
+  host: string,
+): ErrorInfo {
+  const code = typeof err?.code === "string" ? err.code : "";
+  const address =
+    typeof err?.address === "string" && err.address
+      ? err.port
+        ? `${err.address}:${err.port}`
+        : err.address
+      : host;
+  const hostname = typeof err?.hostname === "string" && err.hostname ? err.hostname : host;
+  switch (true) {
+    case code === "ECONNREFUSED":
+      return { code: "net.refused", params: { address } };
+    case code === "ENOTFOUND" ||
+      code === "EAI_AGAIN" ||
+      code === "EAI_NONAME" ||
+      code === "EAI_NODATA":
+      return { code: "net.notFound", params: { host: hostname } };
+    case code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "ENETDOWN":
+      return { code: "net.unreachable", params: { address } };
+    case code === "ECONNRESET":
+      return { code: "net.reset" };
+    case code === "ETIMEDOUT" || code === "ERR_STREAM_PREMATURE_CLOSE":
+      return { code: "net.timeout" };
+    case TLS_ERROR_CODES.has(code):
+      return { code: "net.tls" };
+    case code === "ECONNABORTED":
+      return { code: "net.aborted" };
+    default:
+      return { code: "net.error", params: { message: err?.message || code || "unknown error" } };
+  }
+}
+
+function httpGetJson(urlStr: string, timeoutMs: number): Promise<HttpJsonResult> {
   return new Promise((resolve) => {
     let parsed: URL;
     try {
       parsed = new URL(urlStr);
     } catch {
-      resolve({ status: 0, body: null, error: "地址无效" });
+      resolve({ status: 0, body: null, failure: { code: "net.invalidUrl" } });
       return;
     }
+    let settled = false;
+    const finish = (result: HttpJsonResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
     const transport = parsed.protocol === "https:" ? https : http;
     const req = transport.request(
       {
@@ -153,18 +263,19 @@ function httpGetJson(
           } catch {
             parsedBody = null;
           }
-          resolve({ status: res.statusCode ?? 0, body: parsedBody });
+          finish({ status: res.statusCode ?? 0, body: parsedBody });
         });
         res.on("error", (err) => {
-          resolve({ status: 0, body: null, error: err.message });
+          finish({ status: 0, body: null, failure: describeNetworkError(err, parsed.host) });
         });
       },
     );
     req.on("timeout", () => {
-      req.destroy(new Error("连接超时"));
+      finish({ status: 0, body: null, failure: { code: "net.timeout" } });
+      req.destroy();
     });
     req.on("error", (err) => {
-      resolve({ status: 0, body: null, error: err.message });
+      finish({ status: 0, body: null, failure: describeNetworkError(err, parsed.host) });
     });
     req.end();
   });
@@ -290,38 +401,58 @@ export async function fetchHearthExternalOrigins(
   });
 }
 
-export async function probeHearth(baseUrl: string, timeoutMs = 2500): Promise<HearthProbeResult> {
+function probeFailure(info: ErrorInfo, locale: string): HearthProbeResult {
+  return {
+    ok: false,
+    version: "",
+    hostname: "",
+    displayName: "",
+    error: renderErrorInfo(info, resolveHearthLocale(locale), info.code),
+    errorInfo: info,
+  };
+}
+
+/**
+ * Checks that `baseUrl` serves a formal Hearth server. Failure reasons are reported as
+ * `errorInfo` (locale independent); `error` renders them in `locale` for logs and non-UI clients.
+ */
+export async function probeHearth(
+  baseUrl: string,
+  timeoutMs = 2500,
+  locale: string = DEFAULT_LOCALE,
+): Promise<HearthProbeResult> {
   let normalized: string;
   try {
     normalized = normalizeHearthUrl(baseUrl);
   } catch (err) {
-    return {
-      ok: false,
-      version: "",
-      hostname: "",
-      displayName: "",
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return probeFailure(
+      isHearthUrlError(err) ? err.info : { code: "url.invalid" },
+      locale,
+    );
   }
 
   const health = await httpGetJson(`${normalized}/healthz`, timeoutMs);
   if (health.status !== 200 || asString(health.body?.status) !== "ok") {
-    const reason = health.error
-      ? `无法连接 ${normalized}（${health.error}）`
-      : `无法确认 ${normalized} 上的 Hearth 服务（/healthz 返回 HTTP ${health.status || 0}）`;
-    return { ok: false, version: "", hostname: "", displayName: "", error: reason };
+    return probeFailure(
+      health.failure
+        ? { code: "probe.unreachable", params: { url: normalized }, cause: health.failure }
+        : {
+            code: "probe.notHearth",
+            params: { url: normalized, status: String(health.status || 0) },
+          },
+      locale,
+    );
   }
 
   const ver = await httpGetJson(`${normalized}/api/version`, timeoutMs);
   const version = asString(ver.body?.version);
   if (ver.status !== 200 || !version) {
-    return {
-      ok: false,
-      version: "",
-      hostname: "",
-      displayName: "",
-      error: `${normalized} 可访问，但不是正式版 Hearth 服务（/api/version 校验失败）`,
-    };
+    return probeFailure(
+      ver.failure
+        ? { code: "probe.unreachable", params: { url: normalized }, cause: ver.failure }
+        : { code: "probe.version", params: { url: normalized } },
+      locale,
+    );
   }
 
   const [sysInfo, settings] = await Promise.all([
@@ -351,6 +482,8 @@ export interface ResolveConnectionOptions {
   envUrl?: string;
   defaultLocalUrl?: string;
   timeoutMs?: number;
+  /** Locale tag used to render the human-readable `error` field. */
+  locale?: string;
 }
 
 export async function resolveHearthConnection(
@@ -358,10 +491,11 @@ export async function resolveHearthConnection(
 ): Promise<HearthStatusResult> {
   const timeoutMs = opts.timeoutMs ?? 2000;
   const rawConfigUrl = typeof opts.configUrl === "string" ? opts.configUrl.trim() : "";
+  const locale = opts.locale ?? DEFAULT_LOCALE;
 
   const savedUrl = readSavedHearthUrl(opts.stateDir);
   if (savedUrl) {
-    const probe = await probeHearth(savedUrl, timeoutMs);
+    const probe = await probeHearth(savedUrl, timeoutMs, locale);
     return {
       state: probe.ok ? "connected" : "unreachable",
       url: savedUrl,
@@ -371,6 +505,7 @@ export async function resolveHearthConnection(
       displayName: probe.displayName,
       hostname: probe.hostname,
       error: probe.error,
+      errorInfo: probe.errorInfo,
       probedLocal: false,
     };
   }
@@ -385,14 +520,14 @@ export async function resolveHearthConnection(
         url: rawConfigUrl,
         source: "config",
         configuredUrl: rawConfigUrl,
-        version: "",
-        displayName: "",
-        hostname: "",
-        error: err instanceof Error ? err.message : String(err),
+        ...probeFailure(
+          isHearthUrlError(err) ? err.info : { code: "url.invalid" },
+          locale,
+        ),
         probedLocal: false,
       };
     }
-    const probe = await probeHearth(normalized, timeoutMs);
+    const probe = await probeHearth(normalized, timeoutMs, locale);
     return {
       state: probe.ok ? "connected" : "unreachable",
       url: normalized,
@@ -402,6 +537,7 @@ export async function resolveHearthConnection(
       displayName: probe.displayName,
       hostname: probe.hostname,
       error: probe.error,
+      errorInfo: probe.errorInfo,
       probedLocal: false,
     };
   }
@@ -421,7 +557,7 @@ export async function resolveHearthConnection(
   }
 
   for (const candidate of candidates) {
-    const probe = await probeHearth(candidate, Math.min(timeoutMs, 1500));
+    const probe = await probeHearth(candidate, Math.min(timeoutMs, 1500), locale);
     if (probe.ok) {
       return {
         state: "connected",

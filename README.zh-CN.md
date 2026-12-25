@@ -1,0 +1,88 @@
+[English](README.md) · **简体中文**
+
+# openclaw-hearth
+
+把正式版 [Hearth](https://github.com/jcstrong/hearth) 个人主屏直接嵌入 OpenClaw Control UI：
+
+- **原生左侧栏入口**：在 OpenClaw 左侧栏新增独立的 **Hearth** 图标（`assets/navigation-icon.svg`），点击即可在 OpenClaw 内打开完整的正式版 Hearth 主屏。
+- **零配置本机自动检测**：OpenClaw 与 Hearth 运行在同一台机器上时，自动探测 `http://127.0.0.1:7700`（或 `HEARTH_URL`）并立即进入主屏。
+- **引导式连接与安装**：本机尚未运行 Hearth 时，显示简洁的引导页，既可以连接局域网 / Tailscale 上已有的 Hearth，也可以让 OpenClaw 通过官方 Hearth Skill（`https://gethearth.pages.dev/skill.md`）自动安装。
+- **一键把提示词交给新的 OpenClaw 会话**：在 Hearth 内点击任意 **「复制给 Agent 的提示词」**按钮（接入 Agent、发布应用、制作/修改组件、制作交互预览、制作图标、适配应用）时，自动新建 OpenClaw 会话并把完整提示词填进输入框；无论 Hearth 以中文（`【Hearth 任务】`）还是英文（`[Hearth Task]`）标注提示词均可。
+- **同源网关代理**：通过需鉴权的同源 OpenClaw Gateway 代理（`/_openclaw_hearth/s/<session>/`）加载 Hearth、其 SSE 事件流、官方内置页面（`/apps/system/`、`/apps/containers/`）与沙箱组件 iframe（`/w/...`），避免 localhost 或 Tailscale HTTPS 下的 Mixed Content / CORS 问题。
+- **内置 Hearth Skill**：随插件附带 `skills/hearth/SKILL.md`，OpenClaw Agent 开箱即了解 Hearth 的安装、MCP 接入、发布与组件验收规范。
+- **跟随 OpenClaw 的语言**：插件没有独立的语言设置。界面提供英文、简体中文、繁体中文；错误信息、代理与内嵌的 Hearth 均跟随 OpenClaw Control UI 的语言（见[语言](#语言)）。
+
+## 从 ClawHub 安装
+
+```bash
+openclaw plugins install openclaw-hearth
+```
+
+安装后：
+
+1. 打开 OpenClaw Control UI，点击左侧栏的 **Hearth**。
+2. 如果本机 `7700` 端口已运行正式版 Hearth，会直接进入你的 Hearth 主屏。
+3. 否则，输入已有的 Hearth 地址（如 `http://192.168.1.20:7700` 或 `https://my-host.ts.net:8443`），或点击 **「让 OpenClaw 帮我安装 Hearth」**（英文界面为 **Let OpenClaw install Hearth**）让 OpenClaw 代为安装。
+
+随时右键左侧栏的 **Hearth** 图标，可打开 **连接设置…**（切换或重置 Hearth 地址）、**刷新 Hearth**，或 **在新标签页打开 Hearth**。
+
+## 连接解析
+
+`openclaw-hearth` 按以下顺序解析正式版 Hearth 服务：
+
+1. 在 Hearth 页面里保存的连接（`<OPENCLAW_STATE_DIR>/hearth/connection.json`）
+2. 插件配置 `url`（`plugins.entries.hearth.config.url`，可选）
+3. OpenClaw Gateway 进程上的 `HEARTH_URL` 环境变量（可选）
+4. 自动探测本机 `http://127.0.0.1:7700`
+
+随时右键左侧栏的 **Hearth** 图标，即可切换 Hearth 地址、恢复本机自动检测、刷新，或在新的浏览器标签页中打开 Hearth。
+
+## 语言
+
+插件没有独立的语言设置，所有界面都跟随 OpenClaw Control UI 的语言。
+
+- **插件界面**（侧栏操作、引导页、连接设置、提示条）提供英文、简体中文与繁体中文。OpenClaw 的其他界面语言回退为英文。在 OpenClaw 里切换语言会立即生效，无需刷新页面，也不会丢失已输入的内容。
+- **错误信息**由网关以稳定的错误码输出，再按你的语言渲染。代理的 JSON 错误会依据 `Accept-Language`（或会话的界面语言）选择语言，并通过 `Content-Language` 标明所用语言。
+- **内嵌的 Hearth** 同样跟随 OpenClaw：代理会话会把界面语言传给 Hearth，因此即便浏览器是中文，英文的 OpenClaw 里显示的也是英文 Hearth。在 Hearth 自身设置里固定语言时，以 Hearth 的设置为准。
+- **提示词接力**同时识别中英文的 Hearth Agent 提示词（`【Hearth 任务】` / `【Hearth 接入】` 与 `[Hearth Task]` / `[Hearth Connect]`）。
+
+新增语言只需复制 `src/i18n/en.ts` 翻译一份，并在 `src/i18n/index.ts` 的 `SUPPORTED_LOCALES` 中登记。缺少词条会导致构建失败，`{占位符}` 不一致会导致 `npm test` 失败。
+
+## 本地开发与测试
+
+```bash
+npm install
+npm run build
+npm run validate
+npm test
+
+# 本地安装进 OpenClaw
+openclaw plugins install .
+```
+
+发布前验证与 ClawHub/npm 安装包完全一致的安装流程：
+
+```bash
+npm pack --pack-destination /tmp
+openclaw plugins install npm-pack:/tmp/openclaw-hearth-0.1.0.tgz --force
+openclaw plugins inspect hearth --runtime --json
+```
+
+## 发布到 ClawHub
+
+```bash
+npm i -g clawhub
+clawhub login
+clawhub package publish . --dry-run
+clawhub package publish .
+```
+
+## 安全说明
+
+- 代理路由（`/_openclaw_hearth`）需要通过 OpenClaw 已鉴权的 `operator.write` 功能动作（`mintSession`）签发的每会话 128 位随机能力令牌，并对所有写方法（`POST`、`PUT`、`PATCH`、`DELETE`）校验同源的 `Sec-Fetch-Site` / `Origin`。
+- 代理返回的 HTML 响应设置 `Referrer-Policy: no-referrer`，打开外部地址时使用 `noopener,noreferrer`。
+- 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
+
+## 许可证
+
+Apache-2.0 — 见 [LICENSE](LICENSE)。

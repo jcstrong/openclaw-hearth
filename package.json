@@ -36,6 +36,7 @@
     "skills",
     "openclaw.plugin.json",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE"
   ],
   "peerDependencies": {
@@ -45,8 +46,9 @@
     "typebox": "^1.4.10"
   },
   "devDependencies": {
-    "openclaw": "^2026.12.11",
     "esbuild": "0.28.2",
+    "linkedom": "^0.18.15",
+    "openclaw": "^2026.12.11",
     "typescript": "^7.0.2"
   },
   "openclaw": {

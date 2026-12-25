@@ -3,11 +3,19 @@ import { contract } from "./contract.js";
 import {
   clearSavedHearthUrl,
   fetchHearthExternalOrigins,
+  isHearthUrlError,
   normalizeHearthUrl,
   probeHearth,
   resolveHearthConnection,
   writeSavedHearthUrl,
+  type HearthStatusResult,
 } from "./connection.js";
+import {
+  normalizeLocaleTag,
+  renderErrorInfo,
+  resolveHearthLocale,
+  type ErrorInfo,
+} from "./i18n/index.js";
 import {
   createHearthProxyHandler,
   PROXY_ROUTE_PREFIX,
@@ -31,6 +39,103 @@ function readStateDir(api: {
     // Fall back to default state directory resolution in connection.ts
   }
   return undefined;
+}
+
+/** Normalizes the optional `locale` input to a BCP 47 tag, or "" when the client sent none. */
+function readLocale(input: { locale?: string } | undefined): string {
+  return normalizeLocaleTag(input?.locale);
+}
+
+/**
+ * Failures are returned (not thrown) so the stable `errorInfo` reaches the client: the
+ * Control UI renders the reason in the user's language and re-renders it on a live
+ * language switch, while `error` stays a readable fallback for logs and other clients.
+ */
+function failureResult(current: HearthStatusResult, locale: string) {
+  return {
+    ok: false as const,
+    state: current.state,
+    proxyUrl: "",
+    targetUrl: current.url,
+    source: current.source,
+    configuredUrl: current.configuredUrl,
+    version: current.version,
+    displayName: current.displayName,
+    hostname: current.hostname,
+    error: current.error,
+    ...(current.errorInfo ? { errorInfo: current.errorInfo } : {}),
+    locale,
+    probedLocal: current.probedLocal,
+  };
+}
+
+function urlRejection(code: ErrorInfo["code"], rawUrl: string, locale: string) {
+  const info: ErrorInfo = { code };
+  const trimmed = rawUrl.trim();
+  return failureResult(
+    {
+      state: "unreachable",
+      url: trimmed,
+      source: "none",
+      configuredUrl: trimmed,
+      version: "",
+      displayName: "",
+      hostname: "",
+      error: renderErrorInfo(info, resolveHearthLocale(locale), info.code),
+      errorInfo: info,
+      probedLocal: false,
+    },
+    locale,
+  );
+}
+
+function probeRejection(
+  probe: Awaited<ReturnType<typeof probeHearth>>,
+  url: string,
+  locale: string,
+) {
+  return failureResult(
+    {
+      state: "unreachable",
+      url,
+      source: "none",
+      configuredUrl: url,
+      version: probe.version,
+      displayName: probe.displayName,
+      hostname: probe.hostname,
+      error: probe.error,
+      errorInfo: probe.errorInfo,
+      probedLocal: false,
+    },
+    locale,
+  );
+}
+
+function connectedResult(fields: {
+  proxyUrl: string;
+  targetUrl: string;
+  source: HearthStatusResult["source"];
+  configuredUrl: string;
+  version: string;
+  displayName: string;
+  hostname: string;
+  locale: string;
+  probedLocal: boolean;
+}) {
+  return {
+    ok: true as const,
+    state: "connected" as const,
+    proxyUrl: fields.proxyUrl,
+    targetUrl: fields.targetUrl,
+    source: fields.source,
+    configuredUrl: fields.configuredUrl,
+    version: fields.version,
+    displayName: fields.displayName,
+    hostname: fields.hostname,
+    error: "",
+    locale: fields.locale,
+    probedLocal: fields.probedLocal,
+  };
 }
 
 export default defineFeaturePlugin({
@@ -60,38 +165,52 @@ export default defineFeaturePlugin({
     });
 
     return {
-      status: async () => {
-        return resolveHearthConnection({
-          configUrl: readPluginConfigUrl(api),
-          stateDir: readStateDir(api),
-        });
-      },
-
-      mint_session: async () => {
+      status: async (input) => {
         const current = await resolveHearthConnection({
           configUrl: readPluginConfigUrl(api),
           stateDir: readStateDir(api),
+          locale: readLocale(input),
+        });
+        const {
+          state,
+          url,
+          source,
+          configuredUrl,
+          version,
+          displayName,
+          hostname,
+          error,
+          errorInfo,
+          probedLocal,
+        } = current;
+        return {
+          state,
+          url,
+          source,
+          configuredUrl,
+          version,
+          displayName,
+          hostname,
+          error,
+          ...(errorInfo ? { errorInfo } : {}),
+          probedLocal,
+        };
+      },
+
+      mint_session: async (input) => {
+        const locale = readLocale(input);
+        const current = await resolveHearthConnection({
+          configUrl: readPluginConfigUrl(api),
+          stateDir: readStateDir(api),
+          locale,
         });
         if (current.state !== "connected" || !current.url) {
-          return {
-            ok: false,
-            state: current.state,
-            proxyUrl: "",
-            targetUrl: current.url,
-            source: current.source,
-            configuredUrl: current.configuredUrl,
-            version: current.version,
-            displayName: current.displayName,
-            hostname: current.hostname,
-            error: current.error,
-            probedLocal: current.probedLocal,
-          };
+          return failureResult(current, locale);
         }
         const initialOrigins = await fetchHearthExternalOrigins(current.url, 2000);
-        const { proxyUrl } = sessions.mint(current.url, initialOrigins);
-        return {
-          ok: true,
-          state: "connected" as const,
+        // The session carries the Control UI language so the embedded Hearth follows OpenClaw.
+        const { proxyUrl } = sessions.mint(current.url, initialOrigins, locale);
+        return connectedResult({
           proxyUrl,
           targetUrl: current.url,
           source: current.source,
@@ -99,34 +218,38 @@ export default defineFeaturePlugin({
           version: current.version,
           displayName: current.displayName,
           hostname: current.hostname,
-          error: "",
+          locale,
           probedLocal: current.probedLocal,
-        };
+        });
       },
 
-      connect: async ({ url }) => {
-        const normalized = normalizeHearthUrl(url);
-        const probe = await probeHearth(normalized, 3500);
+      connect: async ({ url, locale: rawLocale }) => {
+        const locale = readLocale({ locale: rawLocale });
+        let normalized: string;
+        try {
+          normalized = normalizeHearthUrl(url);
+        } catch (err) {
+          return urlRejection(isHearthUrlError(err) ? err.code : "url.invalid", url, locale);
+        }
+        const probe = await probeHearth(normalized, 3500, locale);
         if (!probe.ok) {
-          throw new Error(probe.error || `无法连接到 ${normalized}`);
+          return probeRejection(probe, normalized, locale);
         }
         writeSavedHearthUrl(normalized, readStateDir(api));
         sessions.clear();
         const initialOrigins = await fetchHearthExternalOrigins(normalized, 2000);
-        const { proxyUrl } = sessions.mint(normalized, initialOrigins);
-        return {
-          ok: true,
-          state: "connected" as const,
+        const { proxyUrl } = sessions.mint(normalized, initialOrigins, locale);
+        return connectedResult({
           proxyUrl,
           targetUrl: normalized,
-          source: "saved" as const,
+          source: "saved",
           configuredUrl: normalized,
           version: probe.version,
           displayName: probe.displayName,
           hostname: probe.hostname,
-          error: "",
+          locale,
           probedLocal: false,
-        };
+        });
       },
 
       disconnect: async () => {

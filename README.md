@@ -1,3 +1,5 @@
+**English** · [简体中文](README.zh-CN.md)
+
 # openclaw-hearth
 
 Embed your formal [Hearth](https://github.com/jcstrong/hearth) personal web-app home screen directly inside OpenClaw Control UI:
@@ -5,9 +7,10 @@ Embed your formal [Hearth](https://github.com/jcstrong/hearth) personal web-app 
 - **Native Left-Sidebar Entry**: Adds a dedicated **Hearth** icon (`assets/navigation-icon.svg`) to OpenClaw's left sidebar; clicking it opens your full formal Hearth home screen right inside OpenClaw.
 - **Zero-Config Local Auto-Detection**: Automatically probes `http://127.0.0.1:7700` (or `HEARTH_URL`) when OpenClaw runs on the same machine as Hearth and opens your main screen immediately.
 - **Guided Connect & Install Onboarding**: If Hearth is not yet running on the machine, presents a clean onboarding page to either connect an existing LAN / Tailscale Hearth URL or have OpenClaw install Hearth automatically via the official Hearth Skill (`https://gethearth.pages.dev/skill.md`).
-- **One-Click Prompt Handoff to New OpenClaw Chat**: Clicking any **"Copy prompt for Agent"** button inside Hearth (Connect AI Agent, Publish App, Make/Edit Widget, Make Interactive Preview, Make Icon, Adapt App) automatically opens a new OpenClaw conversation with the full prompt pre-filled in the composer.
+- **One-Click Prompt Handoff to New OpenClaw Chat**: Clicking any **"Copy prompt for Agent"** button inside Hearth (Connect AI Agent, Publish App, Make/Edit Widget, Make Interactive Preview, Make Icon, Adapt App) automatically opens a new OpenClaw conversation with the full prompt pre-filled in the composer, whether Hearth labels the prompt in Chinese (`【Hearth 任务】`) or English (`[Hearth Task]`).
 - **Same-Origin Gateway Proxy**: Serves Hearth, its SSE event stream, official builtin pages (`/apps/system/`, `/apps/containers/`), and sandboxed widget iframes (`/w/...`) through an authenticated same-origin OpenClaw Gateway proxy (`/_openclaw_hearth/s/<session>/`), avoiding Mixed Content or CORS issues over localhost or Tailscale HTTPS.
 - **Bundled Hearth Skill**: Ships `skills/hearth/SKILL.md` so OpenClaw agents know Hearth's installation, MCP setup, publishing, and widget verification rules out of the box.
+- **Follows OpenClaw's Language**: The plugin has no language setting of its own. Its UI ships English, 简体中文, and 繁體中文; error messages, the proxy, and the embedded Hearth all follow the OpenClaw Control UI language (see [Languages](#languages)).
 
 ## Install from ClawHub
 
@@ -19,9 +22,9 @@ After installation:
 
 1. Open OpenClaw Control UI and click **Hearth** in the left sidebar.
 2. If formal Hearth is already running locally on port `7700`, you will enter your Hearth home screen immediately.
-3. Otherwise, enter an existing Hearth URL (e.g. `http://192.168.1.20:7700` or `https://my-host.ts.net:8443`) or click **「让 OpenClaw 帮我安装 Hearth」** to install it with OpenClaw.
+3. Otherwise, enter an existing Hearth URL (e.g. `http://192.168.1.20:7700` or `https://my-host.ts.net:8443`) or click **Let OpenClaw install Hearth** (**「让 OpenClaw 帮我安装 Hearth」** in Chinese) to install it with OpenClaw.
 
-Right-click the **Hearth** icon in the left sidebar at any time to open **连接设置…** (switch or reset the Hearth URL), **刷新 Hearth**, or **在新标签页打开 Hearth**.
+Right-click the **Hearth** icon in the left sidebar at any time to open **Connection settings…** (**连接设置…**; switch or reset the Hearth URL), **Reload Hearth** (**刷新 Hearth**), or **Open Hearth in new tab** (**在新标签页打开 Hearth**).
 
 ## Connection Resolution
 
@@ -33,6 +36,17 @@ Right-click the **Hearth** icon in the left sidebar at any time to open **连接
 4. Automatic local probe at `http://127.0.0.1:7700`
 
 Right-click the **Hearth** icon in the left sidebar at any time to switch Hearth URLs, restore local auto-detection, reload, or open Hearth in a new browser tab.
+
+## Languages
+
+The plugin has no language setting of its own; every surface follows the OpenClaw Control UI language.
+
+- **Plugin UI** (sidebar actions, onboarding, connection settings, toasts) ships English, 简体中文, and 繁體中文. Any other OpenClaw UI language falls back to English. Switching the language in OpenClaw takes effect immediately, without reloading the page or losing what you typed.
+- **Error messages** are emitted by the gateway as stable codes and rendered in your language. The proxy negotiates JSON error bodies from `Accept-Language` (or the session's UI language) and names the language used in `Content-Language`.
+- **Embedded Hearth** follows OpenClaw as well: the proxy session carries the UI language to Hearth, so an English OpenClaw shows an English Hearth even in a Chinese browser. A language pinned in Hearth's own settings always wins.
+- **Prompt handoff** recognizes Hearth agent prompts in either language (`【Hearth 任务】` / `【Hearth 接入】` and `[Hearth Task]` / `[Hearth Connect]`).
+
+To add a language, copy `src/i18n/en.ts`, translate it, and list it in `SUPPORTED_LOCALES` in `src/i18n/index.ts`. The build fails on missing keys and `npm test` fails on mismatched `{placeholders}`.
 
 ## Local Development & Testing
 

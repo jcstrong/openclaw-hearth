@@ -7,7 +7,7 @@ import {
   type FeatureClientContract,
 } from "openclaw/plugin-sdk/feature-contract";
 import type { contract } from "./contract.js";
-import { createTranslator } from "./i18n.js";
+import { createTranslator, normalizeLocaleTag, type ErrorInfo } from "./i18n/index.js";
 import { DEFAULT_KEEP_ALIVE_TTL_MS, WarmSessionCache } from "./keep-alive.js";
 import "./control-ui.css";
 
@@ -40,7 +40,19 @@ interface SessionSnapshot {
   displayName: string;
   hostname: string;
   error: string;
+  errorInfo?: ErrorInfo;
+  /** Language tag bound to the proxy session by the gateway. */
+  locale?: string;
   probedLocal: boolean;
+}
+
+/**
+ * A failure to show the user: the gateway's stable `errorInfo` when it supplied one, plus
+ * a ready-made message as fallback. Keeping the code lets a live language switch re-render.
+ */
+interface Failure {
+  info?: ErrorInfo | null;
+  message: string;
 }
 
 interface PendingDraft {
@@ -216,7 +228,9 @@ function keysMatch(host: ControlUiHost, a: string | undefined, b: string | undef
 export default defineControlUiPlugin({
   id: browserContract.pluginId,
   activate(host) {
-    const t = createTranslator(() => host.locale);
+    const t = createTranslator(
+      () => host.locale || (typeof navigator !== "undefined" ? navigator.language : ""),
+    );
     try {
       document.documentElement.style.setProperty("--openclaw-hearth-active-mask", ACTIVE_NAV_ICON_MASK);
       document.documentElement.dataset.openclawHearthMask = "1";
@@ -342,7 +356,7 @@ export default defineControlUiPlugin({
         if (!draft || !keysMatch(host, draft.sessionKey, sessionKey)) {
           return { hidden: true };
         }
-        return { hidden: false };
+        return { hidden: false, label: t("action.prefillPrompt") };
       },
       attach({ sessionKey, composer }) {
         const draft = getActivePendingDraft();
@@ -439,12 +453,22 @@ export default defineControlUiPlugin({
         const root = document.createElement("section");
         root.className = "openclaw-hearth-page";
         root.tabIndex = -1;
+        root.lang = t.locale;
         container.append(root);
 
         let snapshot: SessionSnapshot | null = null;
         let loading = true;
         let loadError = "";
         let settingsModalOpen = false;
+        // Form state lives outside the DOM so re-renders (retry, live language switch)
+        // keep what the user typed and re-localize the reason of a failed attempt.
+        let connectDraft = "";
+        let connectFailure: Failure | null = null;
+        let settingsDraft = "";
+        let settingsFailure: Failure | null = null;
+        let connectPending = false;
+        let lastLocale = t.locale;
+        let lastHostLocale = host.locale ?? "";
         let activePortal: WarmPortalEntry | null = null;
         let activeFrame: HTMLIFrameElement | null = null;
         let toastTimer: number | null = null;
@@ -578,6 +602,90 @@ export default defineControlUiPlugin({
           }, 4000);
         };
 
+        const describeFailure = (failure: Failure | null): string =>
+          failure ? t.error(failure.info, failure.message) : "";
+
+        /** A submit button shows "Connecting…" for as long as a connect attempt is in flight. */
+        const labelConnectButton = (button: HTMLButtonElement, idleLabel: string) => {
+          button.disabled = connectPending;
+          button.textContent = connectPending ? t("settings.connecting") : idleLabel;
+        };
+
+        const failureFromError = (err: unknown): Failure => ({
+          info: (err as { info?: ErrorInfo | null } | null)?.info ?? null,
+          message: err instanceof Error ? err.message : String(err),
+        });
+
+        /** Adopts a connected snapshot after a successful connect or re-connect. */
+        const adoptSnapshot = (next: SessionSnapshot) => {
+          warmCache.clear();
+          activePortal = null;
+          activeFrame = null;
+          snapshot = next;
+          loadError = "";
+          connectDraft = "";
+          connectFailure = null;
+          settingsDraft = "";
+          settingsFailure = null;
+          lastKnownTargetUrl = next.targetUrl;
+          host.ui.invalidate();
+        };
+
+        /**
+         * Validates, probes and connects to `url`. Resolves to a failure description rather
+         * than throwing, so the reason survives re-renders in the current language. Sets
+         * `connectPending` synchronously and clears it when the attempt settles.
+         */
+        const connectTo = async (
+          url: string,
+        ): Promise<{ ok: true; snapshot: SessionSnapshot } | { ok: false; failure: Failure }> => {
+          connectPending = true;
+          try {
+            const trimmed = url.trim();
+            if (!trimmed) {
+              return {
+                ok: false,
+                failure: { info: { code: "url.empty" }, message: t("error.url.empty") },
+              };
+            }
+            const next = (await feature.invoke("connect", {
+              url: trimmed,
+              locale: host.locale || undefined,
+            })) as SessionSnapshot;
+            if (next.ok) return { ok: true, snapshot: next };
+            return { ok: false, failure: { info: next.errorInfo, message: next.error } };
+          } catch (err) {
+            return { ok: false, failure: failureFromError(err) };
+          } finally {
+            connectPending = false;
+          }
+        };
+
+        // Remember the caret so a re-render (for example a live language switch) restores it.
+        let savedSelection: { value: string; start: number | null; end: number | null } | null = null;
+        const captureSelection = () => {
+          const active = document.activeElement;
+          savedSelection =
+            active instanceof HTMLInputElement && root.contains(active)
+              ? { value: active.value, start: active.selectionStart, end: active.selectionEnd }
+              : null;
+        };
+        const restoreSelection = () => {
+          const saved = savedSelection;
+          savedSelection = null;
+          if (!saved) return;
+          const input = root.querySelector<HTMLInputElement>(".openclaw-hearth-input");
+          if (!input || input.value !== saved.value) return;
+          try {
+            input.focus({ preventScroll: true });
+            if (saved.start !== null && saved.end !== null) {
+              input.setSelectionRange(saved.start, saved.end);
+            }
+          } catch {
+            // Ignore focus errors
+          }
+        };
+
         const renderLoading = (label = t("loading.detecting")) => {
           warmCache.clear();
           activePortal = null;
@@ -605,6 +713,8 @@ export default defineControlUiPlugin({
 
         const closeSettingsModal = (restoreFocus = true) => {
           settingsModalOpen = false;
+          settingsDraft = "";
+          settingsFailure = null;
           detachModalKeydown();
           root.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
           activePortal?.portalEl.querySelector(".openclaw-hearth-modal-backdrop")?.remove();
@@ -657,45 +767,50 @@ export default defineControlUiPlugin({
           input.type = "url";
           input.className = "openclaw-hearth-input";
           input.placeholder = "http://127.0.0.1:7700";
-          input.value = snapshot.targetUrl || snapshot.configuredUrl || "http://127.0.0.1:7700";
+          input.value =
+            settingsDraft || snapshot.targetUrl || snapshot.configuredUrl || "http://127.0.0.1:7700";
           input.setAttribute("aria-label", t("settings.newUrlAria"));
+          input.addEventListener("input", () => {
+            settingsDraft = input.value;
+          });
 
           const submitBtn = document.createElement("button");
           submitBtn.type = "submit";
           submitBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
-          submitBtn.textContent = t("settings.switchConnect");
+          labelConnectButton(submitBtn, t("settings.switchConnect"));
 
           const errEl = document.createElement("p");
           errEl.className = "openclaw-hearth-error";
-          errEl.hidden = true;
+          errEl.hidden = settingsFailure === null;
+          if (settingsFailure) errEl.textContent = describeFailure(settingsFailure);
 
           form.append(input, submitBtn);
           form.addEventListener("submit", async (ev) => {
             ev.preventDefault();
+            if (connectPending) return;
+            settingsDraft = input.value;
+            settingsFailure = null;
             errEl.hidden = true;
-            submitBtn.disabled = true;
-            submitBtn.textContent = t("settings.connecting");
-            try {
-              const next = (await feature.invoke("connect", {
-                url: input.value.trim(),
-              })) as SessionSnapshot;
-              if (context.signal.aborted) return;
-              warmCache.clear();
-              activePortal = null;
-              activeFrame = null;
-              snapshot = next;
-              lastKnownTargetUrl = next.targetUrl;
-              host.ui.invalidate();
+            const attempt = connectTo(settingsDraft);
+            labelConnectButton(submitBtn, t("settings.switchConnect"));
+            const result = await attempt;
+            if (context.signal.aborted) return;
+            if (result.ok) {
+              adoptSnapshot(result.snapshot);
               settingsModalOpen = false;
               detachModalKeydown();
               renderCurrent();
-            } catch (err) {
-              if (context.signal.aborted) return;
-              errEl.textContent = err instanceof Error ? err.message : String(err);
-              errEl.hidden = false;
-              submitBtn.disabled = false;
-              submitBtn.textContent = t("settings.switchConnect");
+              return;
             }
+            settingsFailure = result.failure;
+            // A language switch may have re-rendered the dialog while the request was in flight.
+            if (!form.isConnected) {
+              if (settingsModalOpen) renderSettingsModal();
+              return;
+            }
+            errEl.textContent = describeFailure(settingsFailure);
+            errEl.hidden = false;
+            labelConnectButton(submitBtn, t("settings.switchConnect"));
           });
 
           const actions = document.createElement("div");
@@ -719,7 +834,8 @@ export default defineControlUiPlugin({
                 await refreshSession();
               } catch (err) {
                 if (context.signal.aborted) return;
-                errEl.textContent = err instanceof Error ? err.message : String(err);
+                settingsFailure = failureFromError(err);
+                errEl.textContent = describeFailure(settingsFailure);
                 errEl.hidden = false;
                 resetBtn.disabled = false;
               }
@@ -796,7 +912,9 @@ export default defineControlUiPlugin({
           shell.append(hero);
 
           // Unreachable / load error banner
-          const bannerMsg = loadError || snapshot?.error || "";
+          const bannerMsg =
+            loadError ||
+            describeFailure(snapshot ? { info: snapshot.errorInfo, message: snapshot.error } : null);
           if (bannerMsg) {
             const alert = document.createElement("div");
             alert.className = "openclaw-hearth-alert";
@@ -858,44 +976,47 @@ export default defineControlUiPlugin({
           urlInput.type = "text";
           urlInput.className = "openclaw-hearth-input";
           urlInput.placeholder = t("onboarding.connectPlaceholder");
-          urlInput.value = snapshot?.configuredUrl || "http://127.0.0.1:7700";
+          urlInput.value = connectDraft || snapshot?.configuredUrl || "http://127.0.0.1:7700";
           urlInput.setAttribute("aria-label", t("onboarding.connectUrlAria"));
+          urlInput.addEventListener("input", () => {
+            connectDraft = urlInput.value;
+          });
 
           const connectBtn = document.createElement("button");
           connectBtn.type = "submit";
           connectBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
-          connectBtn.textContent = t("onboarding.connectBtn");
+          labelConnectButton(connectBtn, t("onboarding.connectBtn"));
 
           const connectErr = document.createElement("p");
           connectErr.className = "openclaw-hearth-error";
-          connectErr.hidden = true;
+          connectErr.hidden = connectFailure === null;
+          if (connectFailure) connectErr.textContent = describeFailure(connectFailure);
 
           form.append(urlInput, connectBtn);
           form.addEventListener("submit", async (ev) => {
             ev.preventDefault();
+            if (connectPending) return;
+            connectDraft = urlInput.value;
+            connectFailure = null;
             connectErr.hidden = true;
-            connectBtn.disabled = true;
-            connectBtn.textContent = t("settings.connecting");
-            try {
-              const next = (await feature.invoke("connect", {
-                url: urlInput.value.trim(),
-              })) as SessionSnapshot;
-              if (context.signal.aborted) return;
-              warmCache.clear();
-              activePortal = null;
-              activeFrame = null;
-              snapshot = next;
-              loadError = "";
-              lastKnownTargetUrl = next.targetUrl;
-              host.ui.invalidate();
+            const attempt = connectTo(connectDraft);
+            labelConnectButton(connectBtn, t("onboarding.connectBtn"));
+            const result = await attempt;
+            if (context.signal.aborted) return;
+            if (result.ok) {
+              adoptSnapshot(result.snapshot);
               renderCurrent();
-            } catch (err) {
-              if (context.signal.aborted) return;
-              connectErr.textContent = err instanceof Error ? err.message : String(err);
-              connectErr.hidden = false;
-              connectBtn.disabled = false;
-              connectBtn.textContent = t("onboarding.connectBtn");
+              return;
             }
+            connectFailure = result.failure;
+            // A language switch may have re-rendered the form while the request was in flight.
+            if (!form.isConnected) {
+              renderOnboarding();
+              return;
+            }
+            connectErr.textContent = describeFailure(connectFailure);
+            connectErr.hidden = false;
+            labelConnectButton(connectBtn, t("onboarding.connectBtn"));
           });
 
           const connectHint = document.createElement("p");
@@ -982,6 +1103,7 @@ export default defineControlUiPlugin({
 
           center.append(shell);
           root.append(center);
+          restoreSelection();
           if (pendingAutoFocus) {
             pendingAutoFocus = false;
             scheduleFocus();
@@ -1092,7 +1214,9 @@ export default defineControlUiPlugin({
           loadError = "";
           renderLoading();
           try {
-            const next = (await feature.invoke("mint_session", {})) as SessionSnapshot;
+            const next = (await feature.invoke("mint_session", {
+              locale: host.locale || undefined,
+            })) as SessionSnapshot;
             if (context.signal.aborted) return;
             snapshot = next;
             lastKnownTargetUrl = next.ok ? next.targetUrl : "";
@@ -1150,7 +1274,42 @@ export default defineControlUiPlugin({
             postHostThemeToFrame();
           }
         };
-        const unsubscribeHost = context.host.subscribe(syncThemeIfChanged);
+        // OpenClaw can switch UI language while this page is mounted; host.subscribe fires
+        // for it, and every label is re-read live through `t`.
+        const handleLocaleChange = () => {
+          if (context.signal.aborted) return;
+          const nextLocale = t.locale;
+          const nextHostLocale = host.locale ?? "";
+          if (nextLocale === lastLocale && nextHostLocale === lastHostLocale) return;
+          const hostLocaleChanged = nextHostLocale !== lastHostLocale;
+          lastLocale = nextLocale;
+          lastHostLocale = nextHostLocale;
+          root.lang = nextLocale;
+          // Sidebar actions and the composer action pick up their new labels.
+          host.ui.invalidate();
+          if (loading) {
+            renderLoading();
+            return;
+          }
+          if (snapshot?.ok && snapshot.proxyUrl) {
+            // The embedded Hearth follows OpenClaw through the proxy session's language.
+            if (
+              hostLocaleChanged &&
+              normalizeLocaleTag(snapshot.locale) !== normalizeLocaleTag(nextHostLocale)
+            ) {
+              void refreshSession();
+              return;
+            }
+            if (settingsModalOpen) renderSettingsModal();
+            return;
+          }
+          captureSelection();
+          renderOnboarding();
+        };
+        const unsubscribeHost = context.host.subscribe(() => {
+          syncThemeIfChanged();
+          handleLocaleChange();
+        });
         const themeObserver =
           typeof MutationObserver === "function"
             ? new MutationObserver(syncThemeIfChanged)
@@ -1179,7 +1338,17 @@ export default defineControlUiPlugin({
         };
 
         const cached = warmCache.claim();
-        if (cached && cached.portalEl.isConnected && cached.snapshot.ok && cached.snapshot.proxyUrl) {
+        // A session minted before a language switch would embed Hearth in the old language.
+        const cachedLocaleMatches =
+          Boolean(cached) &&
+          normalizeLocaleTag(cached?.snapshot.locale) === normalizeLocaleTag(host.locale ?? "");
+        if (
+          cached &&
+          cachedLocaleMatches &&
+          cached.portalEl.isConnected &&
+          cached.snapshot.ok &&
+          cached.snapshot.proxyUrl
+        ) {
           snapshot = cached.snapshot;
           loading = false;
           loadError = "";

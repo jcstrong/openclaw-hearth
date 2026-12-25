@@ -1,3 +1,14 @@
+import { normalizeLocaleTag } from "./i18n/index.js";
+
+export interface BridgeScriptOptions {
+  /**
+   * Control UI language tag. When set, the embedded page reports it through
+   * `navigator.language` / `navigator.languages` ahead of the browser's own list, so an
+   * app that follows the browser language follows OpenClaw's UI language instead.
+   */
+  locale?: string;
+}
+
 /**
  * Generates the same-origin bridge script injected into proxied Hearth HTML pages.
  *
@@ -8,14 +19,22 @@
  * 2. Guard navigator.serviceWorker.register inside the embedded frame so Hearth's
  *    /sw.js does not replace OpenClaw Control UI's root Service Worker.
  * 3. Rewrite LAN hosted app URLs when OpenClaw is proxying a remote Hearth instance.
- * 4. Intercept Hearth Agent prompts (【Hearth 接入】 / 【Hearth 任务】) copied via
+ * 4. Report the Control UI language as the browser language so the page follows OpenClaw.
+ * 5. Intercept Hearth Agent prompts (【Hearth 接入】 / 【Hearth 任务】 in Chinese,
+ *    [Hearth Connect] / [Hearth Task] in English) copied via
  *    navigator.clipboard.write, navigator.clipboard.writeText, or execCommand("copy")
  *    and post them to the parent OpenClaw Control UI so it opens a new chat with the
  *    prompt pre-filled.
  */
-export function renderBridgeScript(sessionBase: string, targetOrigin: string): string {
+export function renderBridgeScript(
+  sessionBase: string,
+  targetOrigin: string,
+  options: BridgeScriptOptions = {},
+): string {
   const baseJson = JSON.stringify(sessionBase);
   const targetJson = JSON.stringify(targetOrigin);
+  const hostLocale = normalizeLocaleTag(options.locale);
+  const hostLocalesJson = JSON.stringify(hostLocale ? [hostLocale] : []);
 
   return `(function () {
   'use strict';
@@ -24,13 +43,39 @@ export function renderBridgeScript(sessionBase: string, targetOrigin: string): s
 
   var BASE = ${baseJson};
   var TARGET_ORIGIN = ${targetJson};
+  var HOST_LOCALES = ${hostLocalesJson};
   var TARGET_HOST = '';
   try {
     TARGET_HOST = new URL(TARGET_ORIGIN).hostname;
   } catch (_) {}
 
   var HEARTH_PATH_RE = /^\\/(?:api(?:\\/|$|\\?)|w(?:\\/|$|\\?)|apps(?:\\/|$|\\?)|assets\\/|bark(?:\\/|$|\\?)|healthz(?:$|\\?)|logo\\.svg(?:$|\\?)|icon-\\d+[^/?]*|manifest\\.webmanifest(?:$|\\?)|sw\\.js(?:$|\\?))/;
-  var PROMPT_RE = /^【Hearth\\s*(?:接入|任务)】/;
+  // Hearth labels its agent prompts by UI language: 【Hearth 接入】/【Hearth 任务】 in
+  // Chinese, [Hearth Connect]/[Hearth Task] in English. Accept either bracket style.
+  var PROMPT_RE = /^(?:【|\\[)\\s*Hearth\\s*(?:接入|任务|Connect|Task)\\s*(?:】|\\])/i;
+
+  if (HOST_LOCALES.length) {
+    try {
+      var browserLocales = (navigator.languages && navigator.languages.length)
+        ? navigator.languages
+        : (navigator.language ? [navigator.language] : []);
+      var reportedLocales = HOST_LOCALES.slice();
+      for (var li = 0; li < browserLocales.length; li++) {
+        if (reportedLocales.indexOf(browserLocales[li]) === -1) {
+          reportedLocales.push(browserLocales[li]);
+        }
+      }
+      Object.freeze(reportedLocales);
+      Object.defineProperty(navigator, 'languages', {
+        configurable: true,
+        get: function () { return reportedLocales; },
+      });
+      Object.defineProperty(navigator, 'language', {
+        configurable: true,
+        get: function () { return reportedLocales[0]; },
+      });
+    } catch (_) {}
+  }
 
   function rewriteUrl(raw) {
     if (typeof raw !== 'string') {
