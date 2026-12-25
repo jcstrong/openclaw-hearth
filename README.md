@@ -80,6 +80,9 @@ clawhub package publish .
 ## Security Notes
 
 - The Gateway proxy route (`/_openclaw_hearth`) requires a per-session 128-bit random capability token minted exclusively via OpenClaw's authenticated `operator.write` feature action (`mintSession`), and enforces same-origin `Sec-Fetch-Site` / `Origin` checks on all write methods (`POST`, `PUT`, `PATCH`, `DELETE`).
+- A proxy session can only ever reach the Hearth origin it was minted for. The resolved upstream URL must have exactly that origin; a request path that reads as a network-path reference (`//host`, `/\host`, or a percent-encoded form of either) is refused before anything is forwarded, and external embeds (`__ext`) may only follow redirects to their allowlisted host.
+- Only an allow-list of request headers is forwarded to Hearth (content negotiation, cache validators, ranges, `User-Agent`, `X-Hearth-Locale`). Cookies, `Authorization`, gateway credentials (`x-openclaw-*`), forwarding metadata and `Sec-Fetch-*` never leave the gateway, and upstream `Set-Cookie` is never passed back, so the gateway origin accumulates no cookies from Hearth.
+- Every upstream request has an idle timeout; an SSE event stream is bounded by missed heartbeats instead, so a silent upstream never holds a request open.
 - `Referrer-Policy: no-referrer` is set on proxied HTML responses and `noopener,noreferrer` is applied when opening external URLs.
 - Formal Hearth V0.1 itself has no built-in login; keep Hearth bound to a trusted loopback, LAN, or Tailscale tailnet.
 

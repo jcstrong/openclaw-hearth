@@ -25,6 +25,14 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWLIST_REFRESH_COOLDOWN_MS = 3000;
 const MAX_SESSIONS = 32;
 const MAX_REWRITE_BYTES = 8 * 1024 * 1024;
+/** Idle limit for an ordinary upstream request (connect, headers, body). */
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
+/**
+ * Idle limit for a `text/event-stream` response once its headers arrived. Hearth beats
+ * every 25 s, so this is three missed beats: a dead upstream is noticed, a live one never
+ * trips it.
+ */
+const DEFAULT_SSE_IDLE_TIMEOUT_MS = 90_000;
 const EXT_SANDBOX_CSP =
   "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox";
 
@@ -39,15 +47,104 @@ const HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
+/**
+ * Request headers a client may send through to Hearth. An allow-list rather than a
+ * strip-list: cookies, `authorization`, gateway credentials (`x-openclaw-*`), forwarding
+ * metadata and `sec-fetch-*` never reach the upstream, and a header that does not exist
+ * today cannot leak by omission. Headers a proxy must set itself (host, origin,
+ * sec-fetch-site, accept-encoding when rewriting) are assigned after this list is applied.
+ */
+const FORWARDED_REQUEST_HEADERS: ReadonlySet<string> = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "cache-control",
+  "content-type",
+  "content-length",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-range",
+  "if-unmodified-since",
+  "last-event-id",
+  "pragma",
+  "range",
+  "user-agent",
+  "x-hearth-locale",
+]);
+
 interface ProxySession {
   sid: string;
   targetUrl: string;
+  /**
+   * Origin of `targetUrl` as minted ("" when it is not an http(s) origin). Every proxied
+   * request must resolve to exactly this origin; a mismatch is refused.
+   */
+  targetOrigin: string;
   /** Control UI language tag ("" when unknown); forwarded to Hearth as X-Hearth-Locale. */
   locale: string;
   createdAt: number;
   lastUsedAt: number;
   allowedExternalOrigins: Set<string>;
   lastAllowlistRefreshAt: number;
+}
+
+export interface ProxyHandlerOptions {
+  /** Idle timeout for ordinary upstream requests, in milliseconds. */
+  upstreamTimeoutMs?: number;
+  /** Idle timeout for `text/event-stream` upstream responses, in milliseconds. */
+  sseIdleTimeoutMs?: number;
+}
+
+/** The http(s) origin of `targetUrl`, or "" when it is not one. */
+function originOf(targetUrl: string): string {
+  try {
+    const parsed = new URL(targetUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Header names nominated by `Connection` (RFC 9110 §7.6.1), which are hop-by-hop too. */
+function connectionNominees(headers: IncomingMessage["headers"]): Set<string> {
+  const nominees = new Set<string>();
+  for (const value of [headers.connection ?? []].flat()) {
+    for (const token of String(value).split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) nominees.add(name);
+    }
+  }
+  return nominees;
+}
+
+/**
+ * True when a request path below a session base could be read as a network-path
+ * reference, i.e. as naming another host than the session's upstream.
+ *
+ * `new URL("//host/x", base)` resolves to `http://host/x`, and for special schemes the
+ * URL parser treats `\` as `/`, so `/\host/x` and `\/host/x` do the same. Any path that
+ * starts with `//`, `/\`, `\/` or `\` can therefore send the proxy to another host.
+ * Percent-encoded forms (`/%2f/`, `/%5c`) become the same thing in an upstream that
+ * decodes before routing, so the path is decoded — repeatedly, to catch double encoding —
+ * and every form is checked. A path that cannot be decoded is treated as ambiguous.
+ */
+const AMBIGUOUS_PATH_PREFIX_RE = /^(?:\/[\\/]|\\)/;
+
+export function isAmbiguousProxyPath(restPath: string): boolean {
+  let candidate = restPath;
+  for (let round = 0; round < 4; round++) {
+    if (AMBIGUOUS_PATH_PREFIX_RE.test(candidate)) return true;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(candidate);
+    } catch {
+      return true;
+    }
+    if (decoded === candidate) break;
+    candidate = decoded;
+  }
+  return AMBIGUOUS_PATH_PREFIX_RE.test(candidate);
 }
 
 export class ProxySessionStore {
@@ -72,6 +169,7 @@ export class ProxySessionStore {
     this.sessions.set(sid, {
       sid,
       targetUrl,
+      targetOrigin: originOf(targetUrl),
       locale,
       createdAt: now,
       lastUsedAt: now,
@@ -316,6 +414,7 @@ async function handleExternalEmbedProxy(
   res: ServerResponse,
   sessions: ProxySessionStore,
   sess: ProxySession,
+  upstreamTimeoutMs: number,
   sessionBase: string,
   scheme: ExternalColorScheme,
   encodedOrigin: string,
@@ -363,12 +462,27 @@ async function handleExternalEmbedProxy(
     return;
   }
 
+  // Every upstream request of this embed — the first one and each redirect hop — must be
+  // http(s) (`http.request` throws on any other scheme) and must address the decoded
+  // origin's host, that host with or without a leading `www.`, or an allowlisted origin.
+  const extHost = new URL(extOrigin).host;
+  const isExtTargetAllowed = (url: URL): boolean =>
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    (sessions.isExternalOriginAllowed(sess.sid, url.origin) ||
+      url.host === extHost ||
+      url.host === `www.${extHost}` ||
+      extHost === `www.${url.host}`);
+
   const forward = async (targetUrlStr: string, redirectsLeft: number): Promise<void> => {
     let targetUrl: URL;
     try {
       targetUrl = new URL(targetUrlStr);
     } catch {
       respondProxyError(res, 502, "bad_upstream", {}, locale);
+      return;
+    }
+    if (!isExtTargetAllowed(targetUrl)) {
+      respondProxyError(res, 502, "redirect_blocked", {}, locale);
       return;
     }
 
@@ -406,7 +520,7 @@ async function handleExternalEmbedProxy(
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: req.method ?? "GET",
           headers: outHeaders,
-          timeout: 12_000,
+          timeout: upstreamTimeoutMs,
         },
         (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502;
@@ -419,12 +533,13 @@ async function handleExternalEmbedProxy(
             upstreamRes.resume();
             try {
               const nextUrl = new URL(loc, targetUrl);
-              const sameHost =
-                nextUrl.origin === targetUrl.origin ||
-                nextUrl.hostname === `www.${targetUrl.hostname}` ||
-                targetUrl.hostname === `www.${nextUrl.hostname}`;
-              if (sameHost || sessions.isExternalOriginAllowed(sess.sid, nextUrl.origin)) {
-                void forward(nextUrl.href, redirectsLeft - 1).then(done);
+              if (isExtTargetAllowed(nextUrl)) {
+                void forward(nextUrl.href, redirectsLeft - 1)
+                  .then(done)
+                  .catch(() => {
+                    respondProxyError(res, 502, "ext_proxy_error", {}, locale);
+                    done();
+                  });
                 return;
               }
             } catch {
@@ -656,7 +771,13 @@ function collectResponseBody(upstreamRes: IncomingMessage, maxBytes: number): Pr
   });
 }
 
-export function createHearthProxyHandler(sessions: ProxySessionStore) {
+export function createHearthProxyHandler(
+  sessions: ProxySessionStore,
+  options: ProxyHandlerOptions = {},
+) {
+  const upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const sseIdleTimeoutMs = options.sseIdleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
+
   return async function handleHearthProxy(
     req: IncomingMessage,
     res: ServerResponse,
@@ -701,6 +822,13 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
       return true;
     }
 
+    // A path that reads as a network-path reference would move the request to another
+    // host; refuse it before anything is forwarded.
+    if (isAmbiguousProxyPath(restPath)) {
+      respondProxyError(res, 400, "bad_request", {}, locale);
+      return true;
+    }
+
     if (restPath === "/__bridge.js") {
       if (req.method !== "GET" && req.method !== "HEAD") {
         res.statusCode = 405;
@@ -729,6 +857,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
         res,
         sessions,
         sess,
+        upstreamTimeoutMs,
         sessionBase,
         scheme,
         extMatch[2],
@@ -750,20 +879,25 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
       respondProxyError(res, 502, "bad_upstream", {}, locale);
       return true;
     }
+    // The resolved target is authoritative: whatever the path looked like, the request
+    // goes to the session's upstream origin or nowhere.
+    if (!sess.targetOrigin || upstreamUrl.origin !== sess.targetOrigin) {
+      respondProxyError(res, 502, "bad_upstream", {}, locale);
+      return true;
+    }
 
     const rewriteKind = shouldRewritePath(restPath);
     const shouldSniffApps = req.method === "GET" && restPath === "/api/ui/apps";
+    const rewritesBody = rewriteKind !== "none" || shouldSniffApps;
+    // Only allow-listed headers are forwarded, and none that this connection nominates as
+    // hop-by-hop. Credentials, cookies and gateway metadata are thereby never proxied.
+    const hopNominees = connectionNominees(req.headers);
     const outHeaders: Record<string, string | string[]> = {};
     for (const [key, value] of Object.entries(req.headers)) {
       if (value === undefined) continue;
       const lower = key.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-      if (lower === "host" || lower === "origin" || lower === "referer" || lower === "sec-fetch-site") {
-        continue;
-      }
-      if (lower === "accept-encoding" && (rewriteKind !== "none" || shouldSniffApps)) {
-        continue;
-      }
+      if (!FORWARDED_REQUEST_HEADERS.has(lower)) continue;
+      if (HOP_BY_HOP_HEADERS.has(lower) || hopNominees.has(lower)) continue;
       outHeaders[lower] = value;
     }
     outHeaders["host"] = upstreamUrl.host;
@@ -782,7 +916,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
     } else if (incomingOrigin) {
       outHeaders["origin"] = upstreamUrl.origin;
     }
-    if (rewriteKind !== "none" || shouldSniffApps) {
+    if (rewritesBody) {
       outHeaders["accept-encoding"] = "identity";
     }
 
@@ -804,6 +938,7 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
           path: `${upstreamUrl.pathname}${upstreamUrl.search}`,
           method: req.method ?? "GET",
           headers: outHeaders,
+          timeout: upstreamTimeoutMs,
         },
         (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502;
@@ -823,11 +958,17 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
               if (v === undefined) continue;
               const lower = k.toLowerCase();
               if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+              // The proxy is the client's only origin: upstream cookies would otherwise be
+              // set for the OpenClaw gateway and sent back to it on every later request.
+              if (lower === "set-cookie") continue;
               if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
                 continue;
               }
               if (lower === "location" && typeof v === "string") {
-                if (v.startsWith("/") && !v.startsWith("//") && !v.startsWith(`${sessionBase}/`)) {
+                // `/\host` is a network-path reference to browsers too: a backslash is a
+                // slash to them. Both are left alone rather than mistaken for a root path.
+                const networkPath = v.startsWith("//") || v.startsWith("/\\");
+                if (v.startsWith("/") && !networkPath && !v.startsWith(`${sessionBase}/`)) {
                   res.setHeader("Location", `${sessionBase}${v}`);
                   continue;
                 }
@@ -913,6 +1054,9 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
           copyHeaders(false);
           let untrackStream: (() => void) | null = null;
           if (isSse) {
+            // An event stream is idle between beats by design; bound it by missed
+            // heartbeats rather than by the ordinary request timeout.
+            proxyReq.setTimeout(sseIdleTimeoutMs);
             res.setHeader("Cache-Control", "no-cache");
             res.setHeader("X-Accel-Buffering", "no");
             res.flushHeaders?.();
@@ -929,12 +1073,16 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
             untrackStream = null;
             done();
           };
-          upstreamRes.on("error", () => {
+          // A dropped upstream (timeout included) ends the client's stream so a
+          // consumer such as EventSource reconnects instead of waiting forever.
+          const endClientStream = () => {
             if (!res.writableEnded) {
               res.end();
             }
             finishStream();
-          });
+          };
+          upstreamRes.on("error", endClientStream);
+          upstreamRes.on("aborted", endClientStream);
           res.on("close", () => {
             upstreamRes.destroy();
             proxyReq.destroy();
@@ -945,6 +1093,9 @@ export function createHearthProxyHandler(sessions: ProxySessionStore) {
         },
       );
 
+      proxyReq.on("timeout", () => {
+        proxyReq.destroy(Object.assign(new Error("Upstream timed out"), { code: "ETIMEDOUT" }));
+      });
       proxyReq.on("error", (err) => {
         respondProxyError(
           res,

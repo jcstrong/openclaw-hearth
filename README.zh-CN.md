@@ -80,6 +80,9 @@ clawhub package publish .
 ## 安全说明
 
 - 代理路由（`/_openclaw_hearth`）需要通过 OpenClaw 已鉴权的 `operator.write` 功能动作（`mintSession`）签发的每会话 128 位随机能力令牌，并对所有写方法（`POST`、`PUT`、`PATCH`、`DELETE`）校验同源的 `Sec-Fetch-Site` / `Origin`。
+- 代理会话只能访问签发时对应的 Hearth origin：解析后的上游地址必须与该 origin 完全一致；形如网络路径引用的请求路径（`//host`、`/\host` 及其二者的百分号编码形式）会在转发任何内容之前被拒绝；外部嵌入（`__ext`）的重定向也只能落在其已加入允许列表的主机上。
+- 转发给 Hearth 的请求头只有一份允许列表（内容协商、缓存校验、范围请求、`User-Agent`、`X-Hearth-Locale`）。Cookie、`Authorization`、网关凭据（`x-openclaw-*`）、转发元数据与 `Sec-Fetch-*` 都不会离开网关；上游的 `Set-Cookie` 也不会回传，网关 origin 因此不会积累来自 Hearth 的 Cookie。
+- 每个上游请求都有空闲超时；SSE 事件流则改为按丢失的心跳次数来限定，沉默的上游不会让请求一直挂着。
 - 代理返回的 HTML 响应设置 `Referrer-Policy: no-referrer`，打开外部地址时使用 `noopener,noreferrer`。
 - 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
 

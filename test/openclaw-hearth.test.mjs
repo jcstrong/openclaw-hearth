@@ -19,6 +19,7 @@ import {
 import {
   createHearthProxyHandler,
   ProxySessionStore,
+  isAmbiguousProxyPath,
   rewriteBuiltinAppHtml,
   rewriteExternalCss,
   rewriteExternalHtml,
@@ -60,7 +61,8 @@ function httpRequest(urlStr, opts = {}) {
       {
         hostname: u.hostname,
         port: u.port,
-        path: `${u.pathname}${u.search}`,
+        // `rawPath` sends a request target byte-for-byte (backslashes, encoded slashes).
+        path: opts.rawPath ?? `${u.pathname}${u.search}`,
         method: opts.method || "GET",
         headers: opts.headers || {},
       },
@@ -77,6 +79,11 @@ function httpRequest(urlStr, opts = {}) {
       },
     );
     req.on("error", reject);
+    if (opts.timeoutMs) {
+      req.setTimeout(opts.timeoutMs, () => {
+        req.destroy(new Error(`client timed out after ${opts.timeoutMs}ms`));
+      });
+    }
     if (opts.body) req.write(opts.body);
     req.end();
   });
@@ -243,9 +250,11 @@ describe("reverse proxy end-to-end", () => {
   let proxyOrigin;
   let sessions;
   let lastIndexLocaleHeader;
+  const upstreamHits = [];
 
   before(async () => {
     upstreamServer = http.createServer((req, res) => {
+      upstreamHits.push({ url: req.url, method: req.method, headers: req.headers });
       if (req.url === "/") {
         lastIndexLocaleHeader = req.headers["x-hearth-locale"] ?? null;
         const html = `<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"></head><body>hearth</body></html>`;
@@ -256,6 +265,34 @@ describe("reverse proxy end-to-end", () => {
           "Content-Security-Policy": "default-src 'self'; script-src 'self'",
         });
         res.end(gz);
+        return;
+      }
+      if (req.url === "/api/echo") {
+        res.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": "sid=leak; Path=/" });
+        res.end(JSON.stringify({ headers: req.headers }));
+        return;
+      }
+      if (req.url === "/apps/cookie-app/") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Set-Cookie": ["a=1; Path=/", "b=2; Path=/"],
+        });
+        res.end(`<!doctype html><html><head></head><body>cookie app</body></html>`);
+        return;
+      }
+      if (req.url === "/api/redirect/root") {
+        res.writeHead(302, { Location: "/apps/system/" });
+        res.end();
+        return;
+      }
+      if (req.url === "/api/redirect/backslash") {
+        res.writeHead(302, { Location: "/\\evil.example/" });
+        res.end();
+        return;
+      }
+      if (req.url === "/api/redirect/double") {
+        res.writeHead(302, { Location: "//evil.example/" });
+        res.end();
         return;
       }
       if (req.url === "/w/system/overview") {
@@ -402,10 +439,277 @@ describe("reverse proxy end-to-end", () => {
       body: "{}",
     });
     assert.equal(okWrite.status, 200);
-    const parsed = JSON.parse(okWrite.body);
-    assert.equal(parsed.ok, true);
-    assert.equal(parsed.secFetchSite, "same-origin");
-  });
+      const parsed = JSON.parse(okWrite.body);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.secFetchSite, "same-origin");
+    });
+
+    it("refuses network-path targets before anything reaches the upstream", async () => {
+      // Every spelling that a URL parser (or an upstream that decodes before routing)
+      // can read as "another host"…
+      for (const bad of [
+        "//evil.example/x",
+        "///evil.example/y",
+        "/\\evil.example/z",
+        "\\/evil.example",
+        "\\\\evil.example",
+        "/%2f/evil.example",
+        "/%2F/evil.example",
+        "/%5cevil.example",
+        "/%5Cevil.example",
+        "/%252f%252fevil.example",
+        "/%zz",
+      ]) {
+        assert.equal(isAmbiguousProxyPath(bad), true, bad);
+      }
+      // …and none of the ordinary ones.
+      for (const fine of [
+        "/",
+        "/api/ui/apps",
+        "/api/apps/plex%2fmain/integrations/api/proxy/status",
+        "/apps/my%20app/",
+        "/w/_kit/kit.css",
+        "/assets/index-%E4%B8%AD.js",
+      ]) {
+        assert.equal(isAmbiguousProxyPath(fine), false, fine);
+      }
+
+      const { proxyUrl } = sessions.mint(upstreamUrl);
+      const base = proxyUrl.replace(/\/$/, "");
+      const hitsBefore = upstreamHits.length;
+
+      const asUrl = [`${proxyOrigin}${base}//evil.example/x`, `${proxyOrigin}${base}///evil.example/y`];
+      for (const url of asUrl) {
+        const res = await httpRequest(url, { timeoutMs: 5000 });
+        assert.equal(res.status, 400, url);
+        assert.equal(JSON.parse(res.body).error.code, "bad_request", url);
+      }
+
+      // Backslashes and encoded slashes have to be put on the wire verbatim: a URL
+      // object would already have normalised them.
+      const asRawPath = [
+        `${base}/\\evil.example/z`,
+        `${base}\\/evil.example`,
+        `${base}/%2f/evil.example`,
+        `${base}/%5cevil.example`,
+        `${base}/%252f%252fevil.example`,
+      ];
+      for (const rawPath of asRawPath) {
+        const res = await httpRequest(proxyOrigin, { rawPath, timeoutMs: 5000 });
+        assert.equal(res.status, 400, rawPath);
+        assert.equal(JSON.parse(res.body).error.code, "bad_request", rawPath);
+      }
+      assert.equal(upstreamHits.length, hitsBefore, "no refused request reached the upstream");
+
+      // A request that names a host only after the session prefix is not a session path.
+      const notAPath = await httpRequest(proxyOrigin, { rawPath: `${base}/..//evil.example`, timeoutMs: 5000 });
+      assert.equal(notAPath.status, 401);
+      assert.equal(upstreamHits.length, hitsBefore, "no refused request reached the upstream");
+    });
+
+    it("pins every resolved target to the session's upstream origin", async () => {
+      const store = new ProxySessionStore();
+      const handler = createHearthProxyHandler(store);
+      const server = http.createServer((req, res) => {
+        void handler(req, res).then((handled) => {
+          if (!handled) {
+            res.writeHead(404);
+            res.end("unhandled");
+          }
+        });
+      });
+      const origin = await listenServer(server);
+      try {
+        // Second layer on its own: even with a path that passes the syntax check, a
+        // target that does not resolve to the recorded origin is refused.
+        const minted = store.mint(upstreamUrl);
+        store.sessions.get(minted.sid).targetOrigin = "http://elsewhere.example";
+        const hitsBefore = upstreamHits.length;
+        const mismatch = await httpRequest(`${origin}${minted.proxyUrl}api/echo`, { timeoutMs: 5000 });
+        assert.equal(mismatch.status, 502);
+        assert.equal(JSON.parse(mismatch.body).error.code, "bad_upstream");
+        assert.equal(upstreamHits.length, hitsBefore, "the request never left the proxy");
+
+        // A session whose target is not an http(s) origin cannot open a connection at all.
+        const fileSession = store.mint("file:///etc/passwd");
+        const refused = await httpRequest(`${origin}${fileSession.proxyUrl}etc/passwd`, { timeoutMs: 5000 });
+        assert.equal(refused.status, 502);
+        assert.equal(JSON.parse(refused.body).error.code, "bad_upstream");
+      } finally {
+        await closeServer(server);
+      }
+    });
+
+    it("forwards only allow-listed request headers and strips gateway credentials", async () => {
+      const { proxyUrl } = sessions.mint(upstreamUrl);
+      const res = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, {
+        method: "POST",
+        headers: {
+          "Accept": "application/json",
+          "Accept-Language": "zh-CN,zh;q=0.9",
+          "Content-Type": "application/json",
+          "Content-Length": "2",
+          "User-Agent": "openclaw-hearth-test/1.0",
+          "X-Hearth-Locale": "en",
+          "If-None-Match": '"abc"',
+          "Cookie": "openclaw_session=gateway-secret",
+          "Authorization": "Bearer gateway-token",
+          "Proxy-Authorization": "Basic Z2F0ZXdheTpzZWNyZXQ=",
+          "X-Openclaw-Token": "gateway-token",
+          "X-Openclaw-Session": "gateway-session",
+          "X-Forwarded-For": "203.0.113.9",
+          "X-Forwarded-Host": "evil.example",
+          "X-Real-Ip": "203.0.113.9",
+          "Forwarded": "for=203.0.113.9;host=evil.example",
+          "Sec-Fetch-Dest": "empty",
+          "Sec-Fetch-Mode": "cors",
+          "Sec-Fetch-Site": "same-origin",
+          "Referer": "http://127.0.0.1:18789/",
+          "Origin": "http://127.0.0.1:18789",
+          "X-Custom-Secret": "s3cr3t",
+        },
+        body: "{}",
+        timeoutMs: 5000,
+      });
+      assert.equal(res.status, 200);
+      const seen = JSON.parse(res.body).headers;
+      for (const leaked of [
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "x-openclaw-token",
+        "x-openclaw-session",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+        "forwarded",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "referer",
+        "x-custom-secret",
+      ]) {
+        assert.equal(seen[leaked], undefined, `${leaked} must not reach the upstream`);
+      }
+      // What Hearth needs still arrives; where the proxy sets a header, its value wins.
+      assert.equal(seen.accept, "application/json");
+      assert.equal(seen["accept-language"], "zh-CN,zh;q=0.9");
+      assert.equal(seen["content-type"], "application/json");
+      assert.equal(seen["content-length"], "2");
+      assert.equal(seen["user-agent"], "openclaw-hearth-test/1.0");
+      assert.equal(seen["x-hearth-locale"], "en");
+      assert.equal(seen["if-none-match"], '"abc"');
+      assert.equal(seen["sec-fetch-site"], "same-origin");
+      assert.equal(seen.host, new URL(upstreamUrl).host);
+      assert.equal(seen.origin, upstreamUrl);
+
+      // A header the connection nominates as hop-by-hop is dropped even if allow-listed.
+      const nominated = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, {
+        headers: {
+          "Accept": "application/json",
+          "Accept-Language": "zh-CN",
+          "Connection": "keep-alive, x-hop-only, accept-language",
+          "X-Hop-Only": "1",
+        },
+        timeoutMs: 5000,
+      });
+      const seenNominated = JSON.parse(nominated.body).headers;
+      assert.equal(seenNominated.accept, "application/json");
+      assert.equal(seenNominated["accept-language"], undefined);
+      assert.equal(seenNominated["x-hop-only"], undefined);
+    });
+
+    it("drops upstream Set-Cookie and keeps redirects on the session", async () => {
+      const { proxyUrl } = sessions.mint(upstreamUrl);
+      const base = proxyUrl.replace(/\/$/, "");
+
+      const jsonRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, { timeoutMs: 5000 });
+      assert.equal(jsonRes.status, 200);
+      assert.equal(jsonRes.headers["set-cookie"], undefined);
+
+      const htmlRes = await httpRequest(`${proxyOrigin}${proxyUrl}apps/cookie-app/`, { timeoutMs: 5000 });
+      assert.equal(htmlRes.status, 200);
+      assert.ok(htmlRes.body.includes(`<script src="${base}/__bridge.js"></script>`));
+      assert.equal(htmlRes.headers["set-cookie"], undefined);
+
+      // A root-relative redirect stays inside the session path.
+      const rootRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/root`, { timeoutMs: 5000 });
+      assert.equal(rootRes.status, 302);
+      assert.equal(rootRes.headers.location, `${base}/apps/system/`);
+      // Network-path redirects (`/\host` reads as one to a browser) are never mistaken for
+      // root paths, so they cannot be turned into a session path by the rewrite.
+      const backslashRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/backslash`, {
+        timeoutMs: 5000,
+      });
+      assert.equal(backslashRes.status, 302);
+      assert.equal(backslashRes.headers.location, "/\\evil.example/");
+      const doubleRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/double`, { timeoutMs: 5000 });
+      assert.equal(doubleRes.headers.location, "//evil.example/");
+    });
+
+    it("bounds a silent upstream and measures event streams by missed heartbeats", async () => {
+      const sockets = new Set();
+      const slowHearth = http.createServer((req, res) => {
+        if (req.url === "/api/events-slow") {
+          // Idle for longer than the request timeout, then another beat and the end.
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write("event: ping\ndata: 1\n\n");
+          setTimeout(() => {
+            res.write("event: ping\ndata: 2\n\n");
+            res.end();
+          }, 700);
+          return;
+        }
+        if (req.url === "/api/events-dead") {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write("event: ping\ndata: 1\n\n");
+          return; // …and then silence, as after a crashed upstream
+        }
+        // /api/hang: never answers.
+      });
+      slowHearth.on("connection", (socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+      });
+      const slowUrl = await listenServer(slowHearth);
+      const store = new ProxySessionStore();
+      const handler = createHearthProxyHandler(store, { upstreamTimeoutMs: 300, sseIdleTimeoutMs: 900 });
+      const server = http.createServer((req, res) => {
+        void handler(req, res).then((handled) => {
+          if (!handled) {
+            res.writeHead(404);
+            res.end("unhandled");
+          }
+        });
+      });
+      const origin = await listenServer(server);
+      try {
+        const { proxyUrl } = store.mint(slowUrl, [], "zh-CN");
+
+        const started = Date.now();
+        const hung = await httpRequest(`${origin}${proxyUrl}api/hang`, { timeoutMs: 8000 });
+        assert.equal(hung.status, 502);
+        assert.equal(JSON.parse(hung.body).error.code, "hearth_unreachable");
+        assert.equal(JSON.parse(hung.body).error.message, "无法连接到 Hearth（连接超时）");
+        assert.ok(Date.now() - started < 5000, "a silent upstream does not hold the request open");
+
+        // An event stream is allowed to be idle between beats.
+        const slow = await httpRequest(`${origin}${proxyUrl}api/events-slow`, { timeoutMs: 8000 });
+        assert.equal(slow.status, 200);
+        assert.match(slow.body, /data: 1/);
+        assert.match(slow.body, /data: 2/);
+
+        // …but not forever: after the idle limit the client's stream is closed.
+        const deadStarted = Date.now();
+        const dead = await httpRequest(`${origin}${proxyUrl}api/events-dead`, { timeoutMs: 8000 });
+        assert.match(dead.body, /data: 1/);
+        const deadElapsed = Date.now() - deadStarted;
+        assert.ok(deadElapsed >= 800 && deadElapsed < 5000, `closed after the idle limit (${deadElapsed}ms)`);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await closeServer(server);
+        await closeServer(slowHearth);
+      }
+    });
 });
 
 describe("bridge script runtime behavior", () => {
@@ -907,6 +1211,99 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
       const revokedRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`);
       assert.equal(revokedRes.status, 403);
+    } finally {
+      await closeServer(proxyServer);
+      await closeServer(fakeHearth);
+      await closeServer(externalSite);
+    }
+  });
+
+  it("keeps every external embed request on the allowlisted host, redirects included", async () => {
+    let externalOrigin = "";
+    const externalSite = http.createServer((req, res) => {
+      if (req.url === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head></head><body>ext-ok</body></html>`);
+        return;
+      }
+      if (req.url === "/r/self") {
+        res.writeHead(302, { Location: "/" });
+        res.end();
+        return;
+      }
+      if (req.url === "/r/scheme") {
+        // http.request would throw on this scheme; the proxy must refuse it first.
+        res.writeHead(302, { Location: "ftp://127.0.0.1/x" });
+        res.end();
+        return;
+      }
+      if (req.url === "/r/port") {
+        // Same host name on a port nobody allowlisted.
+        res.writeHead(302, { Location: externalOrigin.replace(/:\d+$/, ":9") });
+        res.end();
+        return;
+      }
+      if (req.url === "/r/other") {
+        res.writeHead(302, { Location: "http://evil.example/" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    externalOrigin = await listenServer(externalSite);
+    const encodedExt = Buffer.from(externalOrigin, "utf8").toString("base64url");
+
+    const fakeHearth = http.createServer((req, res) => {
+      if (req.url === "/api/ui/apps") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            { id: "ext-app", url: `${externalOrigin}/`, widgets: [{ source: "embed", embed: { url: `${externalOrigin}/` } }] },
+          ]),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const hearthUrl = await listenServer(fakeHearth);
+
+    const sessions = new ProxySessionStore();
+    const handler = createHearthProxyHandler(sessions, { upstreamTimeoutMs: 2000 });
+    const proxyServer = http.createServer((req, res) => {
+      void handler(req, res).then((handled) => {
+        if (!handled) {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+    });
+    const proxyOrigin = await listenServer(proxyServer);
+
+    try {
+      const { proxyUrl } = sessions.mint(hearthUrl);
+      const base = proxyUrl.replace(/\/$/, "");
+      await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
+
+      // A redirect back to the allowlisted origin is followed.
+      const selfRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/r/self`, { timeoutMs: 5000 });
+      assert.equal(selfRes.status, 200);
+      assert.match(selfRes.body, /ext-ok/);
+
+      // Any other scheme, port or host is refused before a connection is opened.
+      for (const hop of ["scheme", "port", "other"]) {
+        const res = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/r/${hop}`, { timeoutMs: 5000 });
+        assert.equal(res.status, 502, hop);
+        assert.equal(JSON.parse(res.body).error.code, "redirect_blocked", hop);
+      }
+
+      // A network-path suffix under the embed is a path on the allowlisted host, nothing else.
+      const slashed = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}//evil.example/`, {
+        timeoutMs: 5000,
+      });
+      assert.equal(slashed.status, 404);
+      assert.doesNotMatch(slashed.body, /evil\.example/);
     } finally {
       await closeServer(proxyServer);
       await closeServer(fakeHearth);
