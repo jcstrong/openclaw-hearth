@@ -2,7 +2,7 @@
   "id": "hearth",
   "name": "Hearth",
   "description": "Embed your formal Hearth personal web-app home screen directly in OpenClaw with one-click prompt handoff to new chats.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "categories": [
     "infrastructure"
   ],

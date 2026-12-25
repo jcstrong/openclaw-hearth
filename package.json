@@ -1,6 +1,6 @@
 {
   "name": "openclaw-hearth",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Embed your formal Hearth personal web-app home screen directly in OpenClaw with one-click prompt handoff to new chats.",
   "author": "jcstrong",
