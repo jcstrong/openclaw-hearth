@@ -20,6 +20,7 @@ import {
   createHearthProxyHandler,
   PROXY_ROUTE_PREFIX,
   ProxySessionStore,
+  sanitizeClientContext,
 } from "./proxy.js";
 
 function readPluginConfigUrl(api: { pluginConfig?: Record<string, unknown> }): string {
@@ -208,8 +209,15 @@ export default defineFeaturePlugin({
           return failureResult(current, locale);
         }
         const initialOrigins = await fetchHearthExternalOrigins(current.url, 2000);
-        // The session carries the Control UI language so the embedded Hearth follows OpenClaw.
-        const { proxyUrl } = sessions.mint(current.url, initialOrigins, locale);
+        // The session carries the Control UI language so the embedded Hearth follows OpenClaw,
+        // and what the Control UI reported about its own origin and appearance, which the
+        // embedded (sandboxed) Hearth needs with its first paint and in its CSP.
+        const { proxyUrl } = sessions.mint(
+          current.url,
+          initialOrigins,
+          locale,
+          sanitizeClientContext(input.client),
+        );
         return connectedResult({
           proxyUrl,
           targetUrl: current.url,
@@ -223,7 +231,7 @@ export default defineFeaturePlugin({
         });
       },
 
-      connect: async ({ url, locale: rawLocale }) => {
+      connect: async ({ url, locale: rawLocale, client }) => {
         const locale = readLocale({ locale: rawLocale });
         let normalized: string;
         try {
@@ -238,7 +246,7 @@ export default defineFeaturePlugin({
         writeSavedHearthUrl(normalized, readStateDir(api));
         sessions.clear();
         const initialOrigins = await fetchHearthExternalOrigins(normalized, 2000);
-        const { proxyUrl } = sessions.mint(normalized, initialOrigins, locale);
+        const { proxyUrl } = sessions.mint(normalized, initialOrigins, locale, sanitizeClientContext(client));
         return connectedResult({
           proxyUrl,
           targetUrl: normalized,

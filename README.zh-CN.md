@@ -83,7 +83,10 @@ clawhub package publish .
 - 代理会话只能访问签发时对应的 Hearth origin：解析后的上游地址必须与该 origin 完全一致；形如网络路径引用的请求路径（`//host`、`/\host` 及其二者的百分号编码形式）会在转发任何内容之前被拒绝；外部嵌入（`__ext`）的重定向也只能落在其已加入允许列表的主机上。
 - 转发给 Hearth 的请求头只有一份允许列表（内容协商、缓存校验、范围请求、`User-Agent`、`X-Hearth-Locale`）。Cookie、`Authorization`、网关凭据（`x-openclaw-*`）、转发元数据与 `Sec-Fetch-*` 都不会离开网关；上游的 `Set-Cookie` 也不会回传，网关 origin 因此不会积累来自 Hearth 的 Cookie。
 - 每个上游请求都有空闲超时；SSE 事件流则改为按丢失的心跳次数来限定，沉默的上游不会让请求一直挂着。
-- 代理返回的 HTML 响应设置 `Referrer-Policy: no-referrer`，打开外部地址时使用 `noopener,noreferrer`。
+- 嵌入的 Hearth 运行在**不透明 origin 的沙箱**里（iframe 的 `sandbox` 属性不含 `allow-same-origin`，并且代理对每一种浏览器可能当作可执行文档解析的响应——HTML，也包括 SVG、XHTML 等——都下发 CSP `sandbox`）。因此上游内容绝不会以 Control UI 的 origin 运行：拿不到网关凭据或 Cookie，没有共享存储，也读不到 Control UI 文档。上游自己的 CSP 保留在沙箱之后，其中的 `'self'` 会被显式改写为 Control UI 的 origin，因为在 WebKit 下不透明 origin 的文档里 `connect-src` 的 `'self'` 并不匹配。
+- 帧与 Control UI 之间只通过 `postMessage` 通信：Control UI 把主题与调色板发给它所嵌入的那个帧，并且只接受来自该帧、来自不透明 origin（`null`）的消息；帧只接受来自网关自身 origin 的嵌入者发来的主题消息。来自帧的请求以 `Access-Control-Allow-Origin: null` 响应，且绝不带凭据；为其写操作授权的是路径中的会话 id。
+- 只有在用户正在激活页面（点击）期间，才会把提示词交接给 OpenClaw。页面自行复制提示词时，只会是一次普通的剪贴板写入，不会新建会话。
+- 代理响应设置 `Referrer-Policy: no-referrer` 与 `X-Content-Type-Options: nosniff`，打开外部地址时使用 `noopener,noreferrer`。
 - 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
 
 ## 许可证

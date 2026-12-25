@@ -252,7 +252,12 @@ describe("Control UI follows the host language", () => {
       nav.actions.map((action) => action.label),
       ["刷新 Hearth", "连接设置…"],
     );
-    assert.deepEqual(fake.calls, [{ actionId: "mint_session", payload: { locale: "zh-CN" } }]);
+    // The gateway is told where this Control UI is served from and how it looks, for the
+    // embedded (sandboxed) Hearth; the details are checked in the sandbox test below.
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].actionId, "mint_session");
+    assert.equal(fake.calls[0].payload.locale, "zh-CN");
+    assert.ok(fake.calls[0].payload.client, "the mint request carries the client context");
 
     // An empty address is rejected locally, in the current language, without a gateway call.
     await typeInto(root.querySelector(".openclaw-hearth-input"), "   ");
@@ -269,7 +274,9 @@ describe("Control UI follows the host language", () => {
     await typeInto(root.querySelector(".openclaw-hearth-input"), "http://nas:7700");
     await submit(root.querySelector("form"));
     assert.equal(fake.calls.at(-1).actionId, "connect");
-    assert.deepEqual(fake.calls.at(-1).payload, { url: "http://nas:7700", locale: "zh-CN" });
+    const { client, ...connectRest } = fake.calls.at(-1).payload;
+    assert.deepEqual(connectRest, { url: "http://nas:7700", locale: "zh-CN" });
+    assert.ok(client, "a connect request carries the client context too");
     assert.equal(text(".openclaw-hearth-error", root), "无法连接 http://nas:7700（连接被拒绝）");
 
     // Live switch to Traditional Chinese: page, form contents, failure reason and sidebar.
@@ -338,6 +345,80 @@ describe("Control UI follows the host language", () => {
     assert.equal(fake.calls.filter((call) => call.actionId === "mint_session").length, 2);
 
     view?.dispose?.();
+    dispose();
+  });
+
+  it("embeds Hearth in an opaque-origin sandbox and trusts only messages from that frame", async () => {
+    const fake = createFakeHost({ locale: "en" });
+    fake.respond((actionId, payload) =>
+      actionId === "mint_session"
+        ? { ok: true, result: connected(payload.locale) }
+        : { ok: false, error: `unexpected ${actionId}` },
+    );
+    const opened = [];
+    fake.host.sessions.open = (args) => opened.push(args);
+    const { dispose } = await mountPage(fake);
+
+    const frame = document.querySelector("iframe.openclaw-hearth-frame");
+    assert.ok(frame, "embedded Hearth frame is mounted");
+
+    // Sandboxed, and without allow-same-origin: the frame's origin is opaque, so upstream
+    // content never runs with the Control UI's origin.
+    const sandboxTokens = (frame.getAttribute("sandbox") ?? "").split(/\s+/).filter(Boolean);
+    assert.ok(sandboxTokens.includes("allow-scripts"));
+    assert.ok(sandboxTokens.includes("allow-forms"));
+    assert.ok(sandboxTokens.includes("allow-popups"));
+    assert.ok(!sandboxTokens.includes("allow-same-origin"));
+    assert.equal(frame.getAttribute("allow"), "clipboard-write");
+    assert.equal(frame.getAttribute("referrerpolicy"), "no-referrer");
+
+    // What the gateway was told about this Control UI.
+    const mint = fake.calls.find((call) => call.actionId === "mint_session");
+    assert.equal(mint.payload.client.origin, "http://127.0.0.1:18789");
+    assert.ok(["dark", "light"].includes(mint.payload.client.scheme));
+    assert.equal(typeof mint.payload.client.tokens, "object");
+
+    // Theme messages go to the frame with target "*": its origin is opaque ("null"), so a
+    // concrete origin would never match and the message would be dropped.
+    const posted = [];
+    const frameWindow = { postMessage(message, targetOrigin) { posted.push({ message, targetOrigin }); } };
+    Object.defineProperty(frame, "contentWindow", { value: frameWindow, configurable: true });
+    frame.dispatchEvent(new window.Event("load"));
+    await settle();
+    assert.ok(posted.length >= 1);
+    for (const { message, targetOrigin } of posted) {
+      assert.equal(targetOrigin, "*");
+      assert.equal(message.type, "openclaw-hearth:host-theme");
+      assert.deepEqual(Object.keys(message).sort(), ["scheme", "tokens", "type"]);
+    }
+
+    // Messages coming back: only the opaque origin "null", only from the embedded frame,
+    // only well-formed prompts.
+    const deliver = (fields) => {
+      const event = new window.Event("message");
+      Object.assign(event, fields);
+      window.dispatchEvent(event);
+      return settle();
+    };
+    const prompt = { type: "openclaw-hearth:open-prompt", prompt: "【Hearth 任务】make a widget" };
+
+    // A real origin is not the sandboxed frame, whatever it claims to be.
+    await deliver({ origin: "http://127.0.0.1:18789", source: frameWindow, data: prompt });
+    // The right origin, but another window.
+    await deliver({ origin: "null", source: {}, data: prompt });
+    // The right sender, but malformed.
+    await deliver({ origin: "null", source: frameWindow, data: { ...prompt, prompt: 42 } });
+    await deliver({ origin: "null", source: frameWindow, data: { ...prompt, prompt: "   " } });
+    await deliver({ origin: "null", source: frameWindow, data: { ...prompt, prompt: "x".repeat(200_001) } });
+    await deliver({ origin: "null", source: frameWindow, data: "openclaw-hearth:open-prompt" });
+    await deliver({ origin: "null", source: frameWindow, data: null });
+    assert.deepEqual(opened, [], "nothing above reaches OpenClaw");
+
+    // The embedded Hearth, handing over a prompt: a new conversation is opened for it.
+    await deliver({ origin: "null", source: frameWindow, data: prompt });
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].sessionKey, "agent:main");
+
     dispose();
   });
 });

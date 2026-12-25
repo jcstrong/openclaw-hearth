@@ -2,7 +2,13 @@ import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
-import { renderBridgeScript } from "./bridge-script.js";
+import {
+  HOST_TOKEN_KEYS,
+  renderBridgeScript,
+  sanitizeHostTokens,
+  type HostColorScheme,
+  type HostTokenKey,
+} from "./bridge-script.js";
 import {
   describeNetworkError,
   extractExternalOriginsFromApps,
@@ -35,6 +41,34 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
 const DEFAULT_SSE_IDLE_TIMEOUT_MS = 90_000;
 const EXT_SANDBOX_CSP =
   "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox";
+/**
+ * Sandbox of the embedded Hearth document itself, sent as a CSP directive as well as set on
+ * the iframe: it also holds when the proxy URL is opened as a top-level page. Scripts,
+ * forms, downloads, modals and popups are allowed; `allow-same-origin` is deliberately
+ * absent, so the document's origin is opaque and upstream content never runs with the
+ * Control UI's origin, storage or credentials.
+ */
+const EMBED_SANDBOX_DIRECTIVE =
+  "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals";
+/** Directives the proxy decides for the embed; an upstream value is replaced, not merged. */
+const EMBED_OWNED_DIRECTIVE_RE =
+  /^(?:frame-ancestors|upgrade-insecure-requests|block-all-mixed-content)\b/i;
+/** Request headers a preflight may ask for on behalf of the embedded frame. */
+const PREFLIGHT_ALLOWED_HEADERS = [
+  "accept",
+  "accept-language",
+  "cache-control",
+  "content-type",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-range",
+  "if-unmodified-since",
+  "last-event-id",
+  "pragma",
+  "range",
+  "x-hearth-locale",
+];
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -73,6 +107,14 @@ const FORWARDED_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "x-hearth-locale",
 ]);
 
+/** What the Control UI reported about itself when the session was minted. */
+export interface ClientContext {
+  /** http(s) origin the Control UI is served from ("" when it did not say). */
+  origin: string;
+  scheme: HostColorScheme | "";
+  tokens: Partial<Record<HostTokenKey, string>>;
+}
+
 interface ProxySession {
   sid: string;
   targetUrl: string;
@@ -83,6 +125,8 @@ interface ProxySession {
   targetOrigin: string;
   /** Control UI language tag ("" when unknown); forwarded to Hearth as X-Hearth-Locale. */
   locale: string;
+  /** Control UI origin, scheme and palette, rendered into the embed's CSP and bridge script. */
+  client: ClientContext;
   createdAt: number;
   lastUsedAt: number;
   allowedExternalOrigins: Set<string>;
@@ -147,6 +191,104 @@ export function isAmbiguousProxyPath(restPath: string): boolean {
   return AMBIGUOUS_PATH_PREFIX_RE.test(candidate);
 }
 
+const ORIGIN_LIKE_RE = /^[a-z][a-z0-9+.-]*:\/\/[^\s/?#]+$/i;
+const HOST_HEADER_RE = /^(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::\d{1,5})?$/i;
+
+/**
+ * Validates the client context an authenticated Control UI sent with a mint request. Only
+ * an http(s) origin, a known scheme and known palette keys with plain CSS color values
+ * are kept: everything here ends up in a response header or the bridge script.
+ */
+export function sanitizeClientContext(input: unknown): ClientContext {
+  const rec = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  let origin = "";
+  if (typeof rec.origin === "string" && rec.origin.length <= 300 && ORIGIN_LIKE_RE.test(rec.origin)) {
+    try {
+      const parsed = new URL(rec.origin);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username &&
+        !parsed.password &&
+        parsed.origin === rec.origin
+      ) {
+        origin = parsed.origin;
+      }
+    } catch {
+      // Not an origin
+    }
+  }
+  return {
+    origin,
+    scheme: rec.scheme === "dark" || rec.scheme === "light" ? rec.scheme : "",
+    tokens: sanitizeHostTokens(rec.tokens),
+  };
+}
+
+/**
+ * The Content-Security-Policy of an embedded Hearth document: the upstream's own policy,
+ * with the proxy's sandbox in front of it and `'self'` spelled out.
+ *
+ * The document's origin is opaque, and in an opaque-origin document `'self'` does not
+ * match every directive in every engine — WebKit applies it to scripts and styles but not
+ * to `connect-src`, which would leave the embed unable to call its own API — so `'self'`
+ * is widened by the explicit origins the document is actually served from.
+ * `frame-ancestors` and scheme-upgrade directives are the proxy's to decide. The proxy's
+ * `sandbox` is always set, and an upstream `sandbox` directive is kept as well: a policy
+ * with two applies the restrictions of both, so the result is never looser than either.
+ */
+export function composeEmbedCsp(
+  upstreamCsp: string | string[] | undefined,
+  selfOrigins: readonly string[],
+): string {
+  const policies = Array.isArray(upstreamCsp) ? upstreamCsp : upstreamCsp ? [upstreamCsp] : [];
+  const directives = policies
+    .flatMap((policy) => policy.split(";"))
+    .map((directive) => directive.trim())
+    .filter((directive) => directive && !EMBED_OWNED_DIRECTIVE_RE.test(directive));
+  const spelledOut = ["'self'", ...selfOrigins].join(" ");
+  const rewritten = selfOrigins.length
+    ? directives.map((directive) => directive.replace(/'self'/gi, spelledOut))
+    : directives;
+  return [EMBED_SANDBOX_DIRECTIVE, ...rewritten].join("; ");
+}
+
+/** Origins a request's `Host` header names, for spelling out `'self'` when nothing better is known. */
+function hostHeaderOrigins(hostHeader: string | undefined): string[] {
+  const host = String(hostHeader ?? "").trim();
+  return host && HOST_HEADER_RE.test(host) ? [`http://${host}`, `https://${host}`] : [];
+}
+
+/** `Vary` value with `token` added, keeping whatever the upstream already varies on. */
+function withVary(value: string | string[], token: string): string {
+  const tokens = (Array.isArray(value) ? value.join(",") : String(value))
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (!tokens.some((entry) => entry.toLowerCase() === token.toLowerCase())) tokens.push(token);
+  return tokens.join(", ");
+}
+
+/**
+ * Whether a response a browser will parse as a document that can carry script: HTML, but
+ * also SVG (an app icon can be one), XHTML and XML — and anything unlabelled, which a
+ * browser sniffs. Opened as a page or a popup, such a response must never run with the
+ * gateway's origin, so it gets the sandbox whether or not it is the embedded document.
+ */
+export function isScriptableDocumentType(contentType: string | undefined): boolean {
+  const mime = String(contentType ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  return (
+    mime === "" ||
+    mime === "text/html" ||
+    mime === "application/xhtml+xml" ||
+    mime === "image/svg+xml" ||
+    mime === "application/xml" ||
+    mime === "text/xml"
+  );
+}
+
 export class ProxySessionStore {
   private readonly sessions = new Map<string, ProxySession>();
   private readonly activeStreams = new Set<() => void>();
@@ -162,6 +304,7 @@ export class ProxySessionStore {
     targetUrl: string,
     initialExternalOrigins: string[] = [],
     locale: string = "",
+    client: ClientContext = { origin: "", scheme: "", tokens: {} },
   ): { sid: string; proxyUrl: string } {
     this.prune();
     const sid = crypto.randomBytes(16).toString("hex");
@@ -171,6 +314,7 @@ export class ProxySessionStore {
       targetUrl,
       targetOrigin: originOf(targetUrl),
       locale,
+      client,
       createdAt: now,
       lastUsedAt: now,
       allowedExternalOrigins: new Set(initialExternalOrigins),
@@ -565,7 +709,7 @@ async function handleExternalEmbedProxy(
                 lower === "x-frame-options" ||
                 lower === "content-security-policy" ||
                 lower === "content-security-policy-report-only" ||
-                lower === "access-control-allow-origin"
+                lower.startsWith("access-control-")
               ) {
                 continue;
               }
@@ -575,7 +719,11 @@ async function handleExternalEmbedProxy(
               res.setHeader(k, v);
             }
             res.setHeader("Access-Control-Allow-Origin", "*");
-            if (isHtml) {
+            // Nothing from another origin may run as a document with the gateway's origin,
+            // whether it is the embedded page or a scriptable document (an SVG, say) opened
+            // on its own.
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            if (isScriptableDocumentType(contentType)) {
               res.setHeader("Content-Security-Policy", EXT_SANDBOX_CSP);
               res.setHeader("Referrer-Policy", "no-referrer");
             }
@@ -691,20 +839,43 @@ function isWriteMethod(method: string | undefined): boolean {
   return m === "POST" || m === "PUT" || m === "PATCH" || m === "DELETE";
 }
 
-function isWriteOriginAllowed(req: IncomingMessage): boolean {
-  const site = String(req.headers["sec-fetch-site"] ?? "").toLowerCase();
+/**
+ * Whether a write (POST, PUT, PATCH, DELETE) comes from the page that is allowed to write.
+ *
+ * The embedded Hearth runs in an opaque-origin sandbox, so its requests arrive with
+ * `Origin: null` and `Sec-Fetch-Site: cross-site`. What authorises them is the session id
+ * in the request path: a 128-bit secret that only the Control UI and the frame it embedded
+ * hold, so an opaque origin that presents a valid one is that frame. Anything with a real
+ * origin has to be the gateway itself: same-origin or no site per `Sec-Fetch-Site`, else
+ * an `Origin` whose host is the request's host.
+ */
+export function isWriteOriginAllowedFor(
+  origin: string | string[] | undefined,
+  secFetchSite: string | string[] | undefined,
+  host: string | string[] | undefined,
+): boolean {
+  if (typeof origin === "string" && origin.trim() === "null") return true;
+  const site = String(secFetchSite ?? "").toLowerCase();
   if (site) {
     return site === "same-origin" || site === "none";
   }
-  const origin = String(req.headers.origin ?? "");
-  if (!origin) return true;
-  const host = String(req.headers.host ?? "").trim();
-  if (!host) return false;
+  const originText = String(origin ?? "");
+  if (!originText) return true;
+  const hostText = String(host ?? "").trim();
+  if (!hostText) return false;
   try {
-    return new URL(origin).host.toLowerCase() === host.toLowerCase();
+    return new URL(originText).host.toLowerCase() === hostText.toLowerCase();
   } catch {
     return false;
   }
+}
+
+function isWriteOriginAllowed(req: IncomingMessage): boolean {
+  return isWriteOriginAllowedFor(
+    typeof req.headers.origin === "string" ? req.headers.origin : undefined,
+    typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"] : undefined,
+    typeof req.headers.host === "string" ? req.headers.host : undefined,
+  );
 }
 
 function shouldRewritePath(restPath: string): "main" | "builtin" | "widget" | "none" {
@@ -798,6 +969,30 @@ export function createHearthProxyHandler(
       return false;
     }
 
+    // The embedded Hearth is an opaque-origin sandbox (see control-ui.ts): every request it
+    // makes is cross-origin, and its scripts can read only responses carrying these headers
+    // — errors included, so the bridge can see a 401 and recover the session. Never with
+    // credentials: an opaque origin has none, and the session id in the path is the only
+    // authority a request needs.
+    const opaqueOrigin =
+      typeof req.headers.origin === "string" && req.headers.origin.trim() === "null";
+    if (opaqueOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", "null");
+      res.setHeader("Vary", "Origin");
+      // The frame's preflights are answered here, for exactly the headers the proxy
+      // forwards, instead of being relayed to Hearth (which answers CORS for a few routes
+      // only).
+      if (req.method === "OPTIONS") {
+        req.resume();
+        res.statusCode = 204;
+        res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+        res.setHeader("Access-Control-Allow-Headers", PREFLIGHT_ALLOWED_HEADERS.join(", "));
+        res.setHeader("Access-Control-Max-Age", "86400");
+        res.end();
+        return true;
+      }
+    }
+
     const match = SESSION_PATH_RE.exec(parsed.pathname);
     if (!match) {
       respondProxyError(res, 401, "unauthorized", {}, requestLocale(req));
@@ -837,7 +1032,11 @@ export function createHearthProxyHandler(
         return true;
       }
       const script = Buffer.from(
-        renderBridgeScript(sessionBase, sess.targetUrl, { locale: sess.locale }),
+        renderBridgeScript(sessionBase, sess.targetUrl, {
+          locale: sess.locale,
+          scheme: sess.client.scheme || undefined,
+          tokens: sess.client.tokens,
+        }),
         "utf8",
       );
       res.statusCode = 200;
@@ -909,13 +1108,18 @@ export function createHearthProxyHandler(
       outHeaders["x-hearth-locale"] = sess.locale;
     }
     const incomingOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-    if (incomingOrigin === "null") {
-      // Preserve opaque origin from sandboxed /w/ widget and preview iframes so Hearth's
-      // integrationProxyCORS responds with Access-Control-Allow-Origin: null.
+    if (opaqueOrigin) {
+      // Preserve the frame's opaque origin so Hearth's integrationProxyCORS (and any other
+      // origin-aware route) sees the request as the sandboxed one it is.
       outHeaders["origin"] = "null";
     } else if (incomingOrigin) {
       outHeaders["origin"] = upstreamUrl.origin;
     }
+    // Origins the embedded document is served from: what the Control UI said when the
+    // session was minted, else what this request's Host header names.
+    const embedSelfOrigins = sess.client.origin
+      ? [sess.client.origin]
+      : hostHeaderOrigins(typeof req.headers.host === "string" ? req.headers.host : undefined);
     if (rewritesBody) {
       outHeaders["accept-encoding"] = "identity";
     }
@@ -953,6 +1157,15 @@ export function createHearthProxyHandler(
                   contentType.includes("javascript") ||
                   contentType.includes("text/css"))));
 
+          // Every response a browser can parse as a scriptable document — the home screen
+          // and the builtin pages loaded into the plugin's frame, but also an SVG icon or
+          // any HTML opened on its own — gets the proxy's composition: sandbox plus the
+          // upstream's policy, which is never looser than either (a popup the frame opens
+          // escapes the iframe's sandbox attribute, not this).
+          const embedCsp = isScriptableDocumentType(contentType)
+            ? composeEmbedCsp(upstreamRes.headers["content-security-policy"], embedSelfOrigins)
+            : null;
+
           const copyHeaders = (dropLengthAndEncoding: boolean) => {
             for (const [k, v] of Object.entries(upstreamRes.headers)) {
               if (v === undefined) continue;
@@ -964,6 +1177,21 @@ export function createHearthProxyHandler(
               if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
                 continue;
               }
+              // How the response may be framed, embedded and read cross-origin is decided
+              // here, for the frame the proxy serves it into — not by the upstream.
+              if (
+                lower === "x-frame-options" ||
+                lower === "cross-origin-resource-policy" ||
+                lower === "cross-origin-embedder-policy"
+              ) {
+                continue;
+              }
+              if (opaqueOrigin && lower.startsWith("access-control-")) continue;
+              if (opaqueOrigin && lower === "vary") {
+                res.setHeader("Vary", withVary(v, "Origin"));
+                continue;
+              }
+              if (embedCsp !== null && lower === "content-security-policy") continue;
               if (lower === "location" && typeof v === "string") {
                 // `/\host` is a network-path reference to browsers too: a backslash is a
                 // slash to them. Both are left alone rather than mistaken for a root path.
@@ -974,12 +1202,16 @@ export function createHearthProxyHandler(
                 }
               }
               if (lower === "access-control-allow-origin" && typeof v === "string") {
-                if (incomingOrigin && incomingOrigin !== "null" && v === upstreamUrl.origin) {
+                if (incomingOrigin && v === upstreamUrl.origin) {
                   res.setHeader("Access-Control-Allow-Origin", incomingOrigin);
                   continue;
                 }
               }
               res.setHeader(k, v);
+            }
+            res.setHeader("X-Content-Type-Options", "nosniff");
+            if (embedCsp !== null) {
+              res.setHeader("Content-Security-Policy", embedCsp);
             }
             if (contentType.includes("text/html")) {
               res.setHeader("Referrer-Policy", "no-referrer");

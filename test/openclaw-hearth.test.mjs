@@ -17,10 +17,14 @@ import {
   writeSavedHearthUrl,
 } from "../dist/connection.js";
 import {
+  composeEmbedCsp,
   createHearthProxyHandler,
   ProxySessionStore,
   isAmbiguousProxyPath,
+  isScriptableDocumentType,
+  isWriteOriginAllowedFor,
   rewriteBuiltinAppHtml,
+  sanitizeClientContext,
   rewriteExternalCss,
   rewriteExternalHtml,
   rewriteMainHtml,
@@ -278,6 +282,33 @@ describe("reverse proxy end-to-end", () => {
           "Set-Cookie": ["a=1; Path=/", "b=2; Path=/"],
         });
         res.end(`<!doctype html><html><head></head><body>cookie app</body></html>`);
+        return;
+      }
+      if (req.url === "/apps/csp-app/") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "sandbox allow-scripts allow-same-origin; default-src 'self'; frame-ancestors 'self'; upgrade-insecure-requests; script-src 'self'; report-uri /csp-report",
+          "X-Frame-Options": "SAMEORIGIN",
+          "Cross-Origin-Resource-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          Vary: "Accept-Encoding",
+        });
+        res.end(`<!doctype html><html><head></head><body>csp app</body></html>`);
+        return;
+      }
+      if (req.url === "/icon.svg") {
+        res.writeHead(200, { "Content-Type": "image/svg+xml; charset=utf-8" });
+        res.end(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`);
+        return;
+      }
+      if (req.url === "/api/unlabeled") {
+        res.writeHead(200);
+        res.end(`<!doctype html><html><body>sniffed</body></html>`);
+        return;
+      }
+      if (req.url === "/api/text") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("<script>alert(1)</script> as text");
         return;
       }
       if (req.url === "/api/redirect/root") {
@@ -710,27 +741,335 @@ describe("reverse proxy end-to-end", () => {
         await closeServer(slowHearth);
       }
     });
+
+    const EMBED_SANDBOX =
+      "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals";
+    const GATEWAY_ORIGIN = "http://127.0.0.1:18789";
+
+    it("sandboxes the embedded documents with a CSP the proxy composes", async () => {
+      const { proxyUrl } = sessions.mint(upstreamUrl, [], "en", {
+        origin: GATEWAY_ORIGIN,
+        scheme: "dark",
+        tokens: { card: "#123456", line: "rgb(1 2 3)" },
+      });
+      const base = proxyUrl.replace(/\/$/, "");
+
+      // The home screen: the proxy's sandbox first, never allow-same-origin, and Hearth's
+      // own policy kept with 'self' spelled out as the origin the page is really served
+      // from (in an opaque-origin document, WebKit does not match 'self' for connect-src).
+      const main = await httpRequest(`${proxyOrigin}${proxyUrl}`);
+      const csp = String(main.headers["content-security-policy"]);
+      const directives = csp.split(";").map((d) => d.trim());
+      assert.equal(directives[0], EMBED_SANDBOX);
+      assert.ok(!csp.includes("allow-same-origin"));
+      assert.deepEqual(directives.slice(1), [
+        "default-src 'self' http://127.0.0.1:18789",
+        "script-src 'self' http://127.0.0.1:18789",
+      ]);
+
+      // The first paint already carries the Control UI's scheme and palette.
+      const bridge = await httpRequest(`${proxyOrigin}${base}/__bridge.js`);
+      assert.match(bridge.body, /var HOST_SCHEME = "dark";/);
+      assert.match(bridge.body, /var HOST_TOKENS = \{"card":"#123456","line":"rgb\(1 2 3\)"\};/);
+
+      // An upstream does not get to decide how its page is framed or embedded, and its own
+      // sandbox — even one granting same-origin — only adds restrictions on top of ours.
+      const builtin = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`);
+      const bcsp = String(builtin.headers["content-security-policy"]);
+      assert.ok(bcsp.startsWith(`${EMBED_SANDBOX}; sandbox allow-scripts allow-same-origin; `));
+      assert.ok(bcsp.includes("default-src 'self' http://127.0.0.1:18789"));
+      assert.ok(!bcsp.includes("frame-ancestors"));
+      assert.ok(!bcsp.includes("upgrade-insecure-requests"));
+      assert.ok(bcsp.includes("report-uri /csp-report"), "reporting directives are left alone");
+      assert.equal(builtin.headers["x-frame-options"], undefined);
+      assert.equal(builtin.headers["cross-origin-resource-policy"], undefined);
+      assert.equal(builtin.headers["cross-origin-embedder-policy"], undefined);
+      assert.ok(builtin.body.includes(`<script src="${base}/__bridge.js"></script>`));
+
+      // Nested frames (widgets, previews) keep the upstream's own sandbox on top of ours:
+      // the result is never looser than the sandbox Hearth puts around third-party content.
+      const widget = await httpRequest(`${proxyOrigin}${proxyUrl}w/system/overview`);
+      assert.equal(
+        widget.headers["content-security-policy"],
+        `${EMBED_SANDBOX}; sandbox allow-scripts`,
+      );
+      assert.equal(main.headers["x-content-type-options"], "nosniff");
+
+      // A response the frame can open as a page of its own — a popup escapes the iframe's
+      // sandbox attribute — is sandboxed too, whatever its type or lack of one: an SVG icon
+      // can carry script, and an unlabelled body is sniffed. Inert types are left alone.
+      for (const [path, type] of [
+        ["/icon.svg", "image/svg+xml; charset=utf-8"],
+        ["/api/unlabeled", undefined],
+      ]) {
+        const res = await httpRequest(`${proxyOrigin}${proxyUrl}${path.replace("/", "")}`);
+        assert.equal(res.status, 200, path);
+        assert.equal(res.headers["content-type"], type, path);
+        assert.ok(
+          String(res.headers["content-security-policy"]).startsWith(EMBED_SANDBOX),
+          `${path} is sandboxed`,
+        );
+        assert.equal(res.headers["x-content-type-options"], "nosniff", path);
+      }
+      const text = await httpRequest(`${proxyOrigin}${proxyUrl}api/text`);
+      assert.equal(text.headers["content-security-policy"], undefined);
+      assert.equal(text.headers["x-content-type-options"], "nosniff");
+
+      // Without a reported Control UI origin, 'self' is spelled out from the request's Host.
+      const hostDerived = await httpRequest(`${proxyOrigin}${sessions.mint(upstreamUrl).proxyUrl}`);
+      const host = new URL(proxyOrigin).host;
+      assert.ok(
+        String(hostDerived.headers["content-security-policy"]).includes(
+          `default-src 'self' http://${host} https://${host}`,
+        ),
+      );
+    });
+
+    it("answers the sandboxed frame's cross-origin requests and preflights itself", async () => {
+      const { proxyUrl } = sessions.mint(upstreamUrl, [], "en", { origin: GATEWAY_ORIGIN });
+
+      // Every response to the opaque-origin frame is readable by it, and never with credentials.
+      const cors = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, { headers: { Origin: "null" } });
+      assert.equal(cors.status, 200);
+      assert.equal(cors.headers["access-control-allow-origin"], "null");
+      assert.equal(cors.headers["access-control-allow-credentials"], undefined);
+      assert.match(String(cors.headers.vary), /(^|[\s,])Origin([\s,]|$)/i);
+
+      // An upstream CORS header is replaced, not duplicated; an upstream Vary is kept.
+      const upstreamCors = await httpRequest(
+        `${proxyOrigin}${proxyUrl}api/apps/plex/integrations/api/proxy/status`,
+        { headers: { Origin: "null" } },
+      );
+      assert.equal(upstreamCors.headers["access-control-allow-origin"], "null");
+      const builtinCors = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`, {
+        headers: { Origin: "null" },
+      });
+      assert.deepEqual(
+        String(builtinCors.headers.vary)
+          .split(",")
+          .map((v) => v.trim()),
+        ["Accept-Encoding", "Origin"],
+      );
+
+      // Errors too, so the frame's bridge can read a 401 and recover the session.
+      for (const path of ["/_openclaw_hearth/", `/_openclaw_hearth/s/${"0".repeat(32)}/api/echo`]) {
+        const res = await httpRequest(`${proxyOrigin}${path}`, { headers: { Origin: "null" } });
+        assert.equal(res.status, 401, path);
+        assert.equal(res.headers["access-control-allow-origin"], "null", path);
+      }
+      const refused = await httpRequest(
+        `${proxyOrigin}${sessions.mint("ftp://127.0.0.1:9/").proxyUrl}api/echo`,
+        { headers: { Origin: "null" } },
+      );
+      assert.equal(refused.status, 502);
+      assert.equal(refused.headers["access-control-allow-origin"], "null");
+
+      // Nothing is opened to other origins.
+      for (const headers of [{}, { Origin: "https://evil.example" }, { Origin: GATEWAY_ORIGIN }]) {
+        const res = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, { headers });
+        assert.equal(res.headers["access-control-allow-origin"], undefined, JSON.stringify(headers));
+      }
+
+      // The frame's preflight is answered by the proxy, for exactly what it forwards.
+      const hits = upstreamHits.length;
+      const preflight = await httpRequest(`${proxyOrigin}${proxyUrl}api/write`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "null",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "content-type, x-hearth-locale",
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers["access-control-allow-origin"], "null");
+      assert.match(String(preflight.headers["access-control-allow-methods"]), /POST/);
+      const allowed = String(preflight.headers["access-control-allow-headers"]);
+      for (const header of ["content-type", "x-hearth-locale", "if-none-match", "range", "last-event-id"]) {
+        assert.ok(allowed.includes(header), header);
+      }
+      assert.doesNotMatch(allowed, /authorization|cookie|x-openclaw|forwarded|sec-fetch/i);
+      assert.equal(upstreamHits.length, hits, "a preflight is not relayed to Hearth");
+      // Any other OPTIONS is relayed as before.
+      await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, { method: "OPTIONS", headers: { Origin: GATEWAY_ORIGIN } });
+      assert.equal(upstreamHits.length, hits + 1);
+    });
+
+    it("lets the sandboxed frame write, and only the sandboxed frame", async () => {
+      const { proxyUrl } = sessions.mint(upstreamUrl, [], "en", { origin: GATEWAY_ORIGIN });
+      const post = (headers) =>
+        httpRequest(`${proxyOrigin}${proxyUrl}api/write`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: "{}",
+        });
+
+      // From the frame: Sec-Fetch-Site is cross-site and Origin is the opaque "null".
+      const fromFrame = await post({ Origin: "null", "Sec-Fetch-Site": "cross-site" });
+      assert.equal(fromFrame.status, 200);
+      const seen = JSON.parse(fromFrame.body);
+      assert.equal(seen.secFetchSite, "same-origin", "Hearth's own guard sees a same-origin write");
+      assert.equal(seen.host, new URL(upstreamUrl).host);
+
+      // Any other origin, however it presents itself, is refused.
+      for (const headers of [
+        { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" },
+        { Origin: "https://evil.example", "Sec-Fetch-Site": "same-site" },
+        { Origin: "https://evil.example" },
+        { "Sec-Fetch-Site": "cross-site" },
+        { Origin: GATEWAY_ORIGIN, "Sec-Fetch-Site": "cross-site" },
+      ]) {
+        const res = await post(headers);
+        assert.equal(res.status, 403, JSON.stringify(headers));
+        assert.equal(JSON.parse(res.body).error.code, "forbidden_origin");
+      }
+      const site = (origin, secFetchSite, host = "127.0.0.1:18789") =>
+        isWriteOriginAllowedFor(origin, secFetchSite, host);
+      assert.equal(site(" null ", "cross-site"), true);
+      assert.equal(site(undefined, "same-origin"), true);
+      assert.equal(site(undefined, "none"), true);
+      assert.equal(site(GATEWAY_ORIGIN, undefined), true);
+      assert.equal(site("http://127.0.0.1:18789:80", undefined), false);
+      assert.equal(site("http://evil.example:18789", undefined), false);
+      assert.equal(site("not a url", undefined), false);
+      assert.equal(site(undefined, undefined, ""), true, "no browser headers at all: not a browser");
+    });
+
+    it("keeps only an http(s) origin, a known scheme and plain colours in the client context", () => {
+      assert.deepEqual(sanitizeClientContext(undefined), { origin: "", scheme: "", tokens: {} });
+      assert.deepEqual(sanitizeClientContext("http://127.0.0.1:18789"), { origin: "", scheme: "", tokens: {} });
+      for (const origin of [
+        "javascript:alert(1)",
+        "ftp://127.0.0.1",
+        "http://user:pw@127.0.0.1:18789",
+        "http://127.0.0.1:18789/path",
+        "http://127.0.0.1:18789/",
+        "http://127.0.0.1:18789 x",
+        `http://${"a".repeat(300)}.example`,
+      ]) {
+        assert.equal(sanitizeClientContext({ origin }).origin, "", origin);
+      }
+      assert.equal(sanitizeClientContext({ origin: "https://nas.ts.net:8443" }).origin, "https://nas.ts.net:8443");
+      assert.equal(sanitizeClientContext({ scheme: "dark" }).scheme, "dark");
+      assert.equal(sanitizeClientContext({ scheme: "light" }).scheme, "light");
+      for (const scheme of ["purple", "", true, 1, null]) {
+        assert.equal(sanitizeClientContext({ scheme }).scheme, "", String(scheme));
+      }
+      const tokens = sanitizeClientContext({
+        tokens: {
+          card: "#ffffff",
+          t1: "oklch(0.5 0.1 200)",
+          line: "color-mix(in srgb, red 50%, blue)",
+          accent: "red; background: url(x)",
+          menu: "url(x)",
+          canvas: "var(--other)",
+          ok: "element(#x)",
+          bad: 42,
+          "not a key": "#fff",
+          [`k${"x".repeat(40)}`]: "#fff",
+        },
+      }).tokens;
+      assert.deepEqual(tokens, {
+        card: "#ffffff",
+        t1: "oklch(0.5 0.1 200)",
+        line: "color-mix(in srgb, red 50%, blue)",
+      });
+    });
+
+    it("tells scriptable documents from inert responses", () => {
+      for (const type of [
+        "text/html; charset=utf-8",
+        "TEXT/HTML",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/xml; charset=utf-8",
+        "text/xml",
+        "",
+        undefined,
+      ]) {
+        assert.equal(isScriptableDocumentType(type), true, String(type));
+      }
+      for (const type of [
+        "text/plain; charset=utf-8",
+        "application/json",
+        "text/css",
+        "application/javascript",
+        "image/png",
+        "font/woff2",
+        "application/octet-stream",
+        "text/event-stream",
+        "application/pdf",
+      ]) {
+        assert.equal(isScriptableDocumentType(type), false, type);
+      }
+    });
+
+    it("composes an embed CSP from any number of upstream policies", () => {
+      assert.equal(composeEmbedCsp(undefined, ["http://a:1"]), EMBED_SANDBOX);
+      assert.equal(composeEmbedCsp("", []), EMBED_SANDBOX);
+      assert.equal(
+        composeEmbedCsp("default-src 'self'; script-src 'SELF' 'unsafe-inline'", ["https://a.example"]),
+        `${EMBED_SANDBOX}; default-src 'self' https://a.example; script-src 'self' https://a.example 'unsafe-inline'`,
+      );
+      // Several policies in several headers are joined into one; 'self' stays when no origin is known.
+      assert.equal(
+        composeEmbedCsp(["default-src 'self'", "block-all-mixed-content; frame-ancestors *; connect-src 'self'"], []),
+        `${EMBED_SANDBOX}; default-src 'self'; connect-src 'self'`,
+      );
+      // A source list without 'self' is left exactly as it was, and so is reporting.
+      assert.equal(
+        composeEmbedCsp("sandbox; default-src 'none'; report-uri /csp-report; report-to csp-endpoint", ["http://a"]),
+        `${EMBED_SANDBOX}; sandbox; default-src 'none'; report-uri /csp-report; report-to csp-endpoint`,
+      );
+      assert.equal(
+        composeEmbedCsp("default-src 'self'; img-src 'self' data: https:", ["http://a", "https://a"]),
+        `${EMBED_SANDBOX}; default-src 'self' http://a https://a; img-src 'self' http://a https://a data: https:`,
+      );
+    });
 });
 
 describe("bridge script runtime behavior", () => {
+  const BASE = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
+  const GATEWAY = "http://127.0.0.1:18789";
+
+  /** The frame's `location` as the browser reports it inside the sandboxed frame. */
+  function frameLocation() {
+    return {
+      origin: GATEWAY,
+      protocol: "http:",
+      hostname: "127.0.0.1",
+      host: "127.0.0.1:18789",
+      port: "18789",
+      pathname: `${BASE}/`,
+    };
+  }
+
+  function createContext({ navigatorObj, window: sandboxWindow, documentObj, extra = {} } = {}) {
+    return vm.createContext({
+      window: sandboxWindow,
+      navigator: navigatorObj,
+      document: documentObj,
+      URL,
+      Promise,
+      Date,
+      RegExp,
+      Array,
+      Object,
+      String,
+      Map,
+      ...extra,
+    });
+  }
+
   it("rewrites fetch/open URLs and forwards only Hearth Agent prompts with dedupe", async () => {
-    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
-    const script = renderBridgeScript(base, "http://192.168.1.20:7700");
+    const script = renderBridgeScript(BASE, "http://192.168.1.20:7700");
 
     const fetchCalls = [];
     const openCalls = [];
     const posted = [];
     const clipboardWrites = [];
     const nativeItemWrites = [];
-
     const sandboxWindow = {
-      location: {
-        origin: "http://127.0.0.1:18789",
-        protocol: "http:",
-        hostname: "127.0.0.1",
-        port: "18789",
-        pathname: `${base}/`,
-      },
+      location: frameLocation(),
       parent: {
         postMessage(msg, targetOrigin) {
           posted.push({ msg, targetOrigin });
@@ -746,6 +1085,7 @@ describe("bridge script runtime behavior", () => {
       URL,
     };
 
+    // Inside the sandbox reading navigator.serviceWorker throws; the page is activating.
     const navigatorObj = {
       clipboard: {
         writeText(text) {
@@ -757,12 +1097,14 @@ describe("bridge script runtime behavior", () => {
           return Promise.resolve(items);
         },
       },
-      serviceWorker: {
-        register() {
-          throw new Error("should have been stubbed");
-        },
-      },
+      userActivation: { isActive: true },
     };
+    Object.defineProperty(navigatorObj, "serviceWorker", {
+      configurable: true,
+      get() {
+        throw new TypeError("SecurityError: Service worker is disabled because the context is sandboxed");
+      },
+    });
 
     const documentObj = {
       activeElement: null,
@@ -771,40 +1113,35 @@ describe("bridge script runtime behavior", () => {
       },
     };
 
-    const ctx = vm.createContext({
-      window: sandboxWindow,
-      navigator: navigatorObj,
-      document: documentObj,
-      URL,
-      Promise,
-      Date,
-      RegExp,
-      Array,
-      Object,
-      String,
-    });
-    vm.runInContext(script, ctx);
+    vm.runInContext(script, createContext({ navigatorObj, window: sandboxWindow, documentObj }));
 
     // Fetch rewriting
     await sandboxWindow.fetch("/api/ui/apps");
     await sandboxWindow.fetch("http://127.0.0.1:18789/w/plex/card");
     await sandboxWindow.fetch("https://example.com/external");
     assert.deepEqual(fetchCalls, [
-      `${base}/api/ui/apps`,
-      `http://127.0.0.1:18789${base}/w/plex/card`,
+      `${BASE}/api/ui/apps`,
+      `http://127.0.0.1:18789${BASE}/w/plex/card`,
       "https://example.com/external",
     ]);
 
     // window.open rewriting (same-origin Hearth path + remote NAS LAN port)
     sandboxWindow.open("/apps/system/", "_blank", "");
     sandboxWindow.open("http://127.0.0.1:8501/app", "_blank", "");
-    assert.equal(openCalls[0].url, `${base}/apps/system/`);
+    assert.equal(openCalls[0].url, `${BASE}/apps/system/`);
     assert.equal(openCalls[1].url, "http://192.168.1.20:8501/app");
     assert.match(openCalls[1].features, /noreferrer/);
 
-    // Service Worker register is safely stubbed
-    const reg = await navigatorObj.serviceWorker.register("/sw.js");
-    assert.equal(reg.scope, `http://127.0.0.1:18789${base}/`);
+    // Service Worker: unreadable natively, replaced by an inert container that Hearth's
+    // unguarded notification code can use.
+    const container = navigatorObj.serviceWorker;
+    assert.equal(typeof container.addEventListener, "function");
+    container.addEventListener("message", () => {});
+    assert.equal(container.controller, null);
+    const reg = await container.register("/sw.js");
+    assert.equal(reg.scope, `${GATEWAY}${BASE}/`);
+    assert.equal(await container.getRegistration("/"), null);
+    assert.equal(await container.ready, reg);
 
     // Ordinary URL copy does NOT trigger new OpenClaw chat and passes through to clipboard
     await navigatorObj.clipboard.writeText("http://192.168.1.20:8501/");
@@ -817,7 +1154,7 @@ describe("bridge script runtime behavior", () => {
     await navigatorObj.clipboard.writeText(prompt);
     assert.equal(posted.length, 1);
     assert.deepEqual(clipboardWrites, ["http://192.168.1.20:8501/"]);
-    assert.equal(posted[0].targetOrigin, "http://127.0.0.1:18789");
+    assert.equal(posted[0].targetOrigin, GATEWAY);
     assert.deepEqual(
       { type: posted[0].msg.type, prompt: posted[0].msg.prompt },
       {
@@ -839,14 +1176,14 @@ describe("bridge script runtime behavior", () => {
   });
 
   it("forwards English Hearth prompts and reports the Control UI language as browser language", async () => {
-    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
-    const script = renderBridgeScript(base, "http://127.0.0.1:7700", { locale: "zh-TW" });
+    const script = renderBridgeScript(BASE, "http://127.0.0.1:7700", { locale: "zh-TW" });
 
     const posted = [];
     const clipboardWrites = [];
     const navigatorObj = {
       language: "en-US",
       languages: ["en-US", "en"],
+      userActivation: { isActive: true },
       clipboard: {
         writeText(text) {
           clipboardWrites.push(text);
@@ -855,13 +1192,7 @@ describe("bridge script runtime behavior", () => {
       },
     };
     const sandboxWindow = {
-      location: {
-        origin: "http://127.0.0.1:18789",
-        protocol: "http:",
-        hostname: "127.0.0.1",
-        port: "18789",
-        pathname: `${base}/`,
-      },
+      location: frameLocation(),
       parent: {
         postMessage(msg, targetOrigin) {
           posted.push({ msg, targetOrigin });
@@ -869,19 +1200,7 @@ describe("bridge script runtime behavior", () => {
       },
       URL,
     };
-    const ctx = vm.createContext({
-      window: sandboxWindow,
-      navigator: navigatorObj,
-      document: {},
-      URL,
-      Promise,
-      Date,
-      RegExp,
-      Array,
-      Object,
-      String,
-    });
-    vm.runInContext(script, ctx);
+    vm.runInContext(script, createContext({ navigatorObj, window: sandboxWindow, documentObj: {} }));
 
     // The host language leads; the browser's own preferences follow as lower priority.
     assert.equal(navigatorObj.language, "zh-TW");
@@ -909,7 +1228,7 @@ describe("bridge script runtime behavior", () => {
         },
       ],
     );
-    assert.ok(posted.every((p) => p.targetOrigin === "http://127.0.0.1:18789"));
+    assert.ok(posted.every((p) => p.targetOrigin === GATEWAY));
     assert.deepEqual(clipboardWrites, []);
 
     // Bracketed text that is not a Hearth prompt is still an ordinary clipboard write.
@@ -919,21 +1238,61 @@ describe("bridge script runtime behavior", () => {
     assert.deepEqual(clipboardWrites, ["[Hearth] just a mention", "Hearth Task] missing opening bracket"]);
   });
 
+  it("hands a prompt to OpenClaw only while the user is activating the page", async () => {
+    const script = renderBridgeScript(BASE, "http://127.0.0.1:7700");
+    const prompt = "【Hearth 任务】do something the page wants, on its own";
+    for (const userActivation of [undefined, { isActive: false }, { isActive: "true" }, { isActive: 1 }]) {
+      const posted = [];
+      const clipboardWrites = [];
+      const itemWrites = [];
+      const execCommands = [];
+      const navigatorObj = {
+        userActivation,
+        clipboard: {
+          writeText(text) {
+            clipboardWrites.push(text);
+            return Promise.resolve();
+          },
+          write(items) {
+            itemWrites.push(items);
+            return Promise.resolve(items);
+          },
+        },
+      };
+      const sandboxWindow = {
+        location: frameLocation(),
+        parent: { postMessage(msg) { posted.push(msg); } },
+        URL,
+      };
+      const documentObj = {
+        activeElement: null,
+        getSelection: () => prompt,
+        execCommand(commandId) {
+          execCommands.push(commandId);
+          return true;
+        },
+      };
+      vm.runInContext(script, createContext({ navigatorObj, window: sandboxWindow, documentObj }));
+
+      // A page that copies a prompt without a click gets an ordinary copy and no handoff —
+      // through every copy path the bridge intercepts.
+      await navigatorObj.clipboard.writeText(prompt);
+      await navigatorObj.clipboard.write([{ getType: async () => ({ text: async () => prompt }) }]);
+      documentObj.execCommand("copy");
+      assert.equal(posted.length, 0, `no handoff for userActivation=${JSON.stringify(userActivation)}`);
+      assert.deepEqual(clipboardWrites, [prompt]);
+      assert.equal(itemWrites.length, 1);
+      assert.deepEqual(execCommands, ["copy"]);
+    }
+  });
+
   it("leaves the browser language alone when the Control UI sent no locale", () => {
-    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
-    const script = renderBridgeScript(base, "http://127.0.0.1:7700", { locale: "not a tag!" });
+    const script = renderBridgeScript(BASE, "http://127.0.0.1:7700", { locale: "not a tag!" });
     const navigatorObj = { language: "en-US", languages: ["en-US"] };
-    const ctx = vm.createContext({
-      window: { location: { origin: "http://127.0.0.1:18789" }, URL },
-      navigator: navigatorObj,
-      document: {},
-      URL,
-      Promise,
-      Date,
-      RegExp,
-      Array,
-      Object,
-      String,
+    const ctx = createContext({
+      navigatorObj,
+      window: { location: frameLocation(), URL },
+      documentObj: {},
     });
     vm.runInContext(script, ctx);
     assert.equal(navigatorObj.language, "en-US");
@@ -942,18 +1301,11 @@ describe("bridge script runtime behavior", () => {
   });
 
   it("notifies parent on Hearth proxy 401 with throttle and ignores external 401s", async () => {
-    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
-    const script = renderBridgeScript(base, "http://127.0.0.1:7700");
+    const script = renderBridgeScript(BASE, "http://127.0.0.1:7700");
 
     const posted = [];
     const sandboxWindow = {
-      location: {
-        origin: "http://127.0.0.1:18789",
-        protocol: "http:",
-        hostname: "127.0.0.1",
-        port: "18789",
-        pathname: `${base}/`,
-      },
+      location: frameLocation(),
       parent: {
         postMessage(msg, targetOrigin) {
           posted.push({ msg, targetOrigin });
@@ -965,56 +1317,37 @@ describe("bridge script runtime behavior", () => {
       URL,
     };
 
-    const ctx = vm.createContext({
-      window: sandboxWindow,
-      navigator: {},
-      document: {},
-      URL,
-      Promise,
-      Date,
-      RegExp,
-      Array,
-      Object,
-      String,
-    });
-    vm.runInContext(script, ctx);
+    vm.runInContext(script, createContext({ navigatorObj: {}, window: sandboxWindow, documentObj: {} }));
 
     // External and /__ext/ 401s must NOT trigger session recovery
     await sandboxWindow.fetch("https://example.com/private");
-    await sandboxWindow.fetch(`${base}/__ext/aHR0cHM6Ly9leGFtLmNvbQ/api/me`);
+    await sandboxWindow.fetch(`${BASE}/__ext/aHR0cHM6Ly9leGFtLmNvbQ/api/me`);
     assert.equal(posted.length, 0);
 
     // Hearth proxy 401 triggers session-expired notification once (second is throttled)
     await sandboxWindow.fetch("/api/ui/apps");
     await sandboxWindow.fetch("/api/ui/apps");
     assert.equal(posted.length, 1);
-    assert.equal(posted[0].targetOrigin, "http://127.0.0.1:18789");
+    assert.equal(posted[0].targetOrigin, GATEWAY);
     assert.deepEqual({ type: posted[0].msg.type }, { type: "openclaw-hearth:session-expired" });
   });
 
-  it("syncs prefers-color-scheme matchMedia with OpenClaw host theme messages", () => {
-    const base = "/_openclaw_hearth/s/0123456789abcdef0123456789abcdef";
-    const script = renderBridgeScript(base, "http://127.0.0.1:7700");
-
-    const messageListeners = [];
+  it("takes the first-paint theme with the script and never reads the parent document", () => {
+    const parentDocumentReads = [];
     const parentRef = {
-      document: {
-        documentElement: {
-          dataset: { themeMode: "dark" },
-          style: { colorScheme: "dark" },
-        },
-      },
       postMessage() {},
-    };
-
-    const sandboxWindow = {
-      location: {
-        origin: "http://127.0.0.1:18789",
-        protocol: "http:",
-        hostname: "127.0.0.1",
-        port: "18789",
-        pathname: `${base}/`,
+      get document() {
+        parentDocumentReads.push("document");
+        throw new Error("Blocked a frame with origin \"null\" from accessing a cross-origin frame");
       },
+      getComputedStyle() {
+        parentDocumentReads.push("getComputedStyle");
+        throw new Error("cross-origin");
+      },
+    };
+    const messageListeners = [];
+    const sandboxWindow = {
+      location: frameLocation(),
       parent: parentRef,
       matchMedia(q) {
         return { media: q, matches: false, addEventListener() {}, removeEventListener() {} };
@@ -1024,48 +1357,127 @@ describe("bridge script runtime behavior", () => {
       },
       URL,
     };
+    const styleEl = { id: "", textContent: "" };
+    const documentObj = {
+      getElementById() {
+        return null;
+      },
+      createElement() {
+        return styleEl;
+      },
+      head: { appendChild() {} },
+      documentElement: { appendChild() {} },
+    };
 
-    const ctx = vm.createContext({
-      window: sandboxWindow,
-      navigator: {},
-      document: {},
-      URL,
-      Promise,
-      Date,
-      RegExp,
-      Array,
-      Object,
-      String,
+    const script = renderBridgeScript(BASE, "http://127.0.0.1:7700", {
+      scheme: "dark",
+      tokens: { card: "#111111", line: "oklch(0.4 0.05 260)", accent: "red; background: url(x)", "not a key": "#fff", t1: 42 },
     });
-    vm.runInContext(script, ctx);
+    vm.runInContext(script, createContext({ navigatorObj: {}, window: sandboxWindow, documentObj }));
+
+    // Before any message from the parent, the page already follows the Control UI's scheme.
+    assert.equal(sandboxWindow.matchMedia("(prefers-color-scheme: dark)").matches, true);
+    assert.deepEqual(parentDocumentReads, [], "the parent document is cross-origin and is never read");
+    // Only known keys with plain colour values reach the style element.
+    assert.match(styleEl.textContent, /^:root:not\(\[data-mode\]\),:root\[data-mode="dark"\]\{/);
+    assert.ok(styleEl.textContent.includes("--card:#111111 !important;"));
+    assert.ok(styleEl.textContent.includes("--line:oklch(0.4 0.05 260) !important;"));
+    assert.ok(!styleEl.textContent.includes("accent"));
+    assert.ok(!styleEl.textContent.includes("not a key"));
+    assert.ok(!styleEl.textContent.includes("t1"));
+    assert.ok(!styleEl.textContent.includes("url("));
 
     const mqDark = sandboxWindow.matchMedia("(prefers-color-scheme: dark)");
-    assert.equal(mqDark.matches, true);
-
     const changes = [];
     mqDark.addEventListener("change", (ev) => changes.push(ev.matches));
 
-    // Host flips to light
-    for (const fn of messageListeners) {
-      fn({
-        origin: "http://127.0.0.1:18789",
-        source: parentRef,
-        data: { type: "openclaw-hearth:host-theme", scheme: "light" },
-      });
-    }
+    // Later updates arrive by message, and only from the window that embeds this frame,
+    // on the origin this page is served from.
+    const deliver = (event) => {
+      for (const fn of messageListeners) fn(event);
+    };
+    deliver({
+      origin: GATEWAY,
+      source: parentRef,
+      data: { type: "openclaw-hearth:host-theme", scheme: "light" },
+    });
     assert.equal(mqDark.matches, false);
     assert.deepEqual(changes, [false]);
 
-    // Host flips back to dark
-    for (const fn of messageListeners) {
-      fn({
-        origin: "http://127.0.0.1:18789",
-        source: parentRef,
-        data: { type: "openclaw-hearth:host-theme", scheme: "dark" },
-      });
-    }
+    deliver({ origin: "http://127.0.0.1:7777", source: parentRef, data: { type: "openclaw-hearth:host-theme", scheme: "dark" } });
+    deliver({ origin: "null", source: parentRef, data: { type: "openclaw-hearth:host-theme", scheme: "dark" } });
+    deliver({ origin: GATEWAY, source: {}, data: { type: "openclaw-hearth:host-theme", scheme: "dark" } });
+    deliver({ origin: GATEWAY, source: parentRef, data: { type: "openclaw-hearth:host-theme", scheme: "purple" } });
+    deliver("openclaw-hearth:host-theme");
+    deliver(null);
+    assert.equal(mqDark.matches, false, "messages from anywhere else, or with another scheme, change nothing");
+    assert.deepEqual(changes, [false]);
+    assert.deepEqual(parentDocumentReads, []);
+
+    deliver({ origin: GATEWAY, source: parentRef, data: { type: "openclaw-hearth:host-theme", scheme: "dark", tokens: { card: "#222222" } } });
     assert.equal(mqDark.matches, true);
     assert.deepEqual(changes, [false, true]);
+    assert.ok(styleEl.textContent.includes("--card:#222222 !important;"));
+  });
+
+  it("gives the page working storage where the sandbox denies it", () => {
+    const sandboxWindow = { location: frameLocation(), URL };
+    // As in the sandbox: reading the native storage properties throws SecurityError.
+    Object.defineProperty(sandboxWindow, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: The document is sandboxed and lacks the 'allow-same-origin' flag.");
+      },
+    });
+    Object.defineProperty(sandboxWindow, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: The document is sandboxed and lacks the 'allow-same-origin' flag.");
+      },
+    });
+    vm.runInContext(renderBridgeScript(BASE, "http://127.0.0.1:7700"), createContext({ navigatorObj: {}, window: sandboxWindow, documentObj: {} }));
+
+    const ls = sandboxWindow.localStorage;
+    const ss = sandboxWindow.sessionStorage;
+    assert.notEqual(ls, ss, "each store has its own backing");
+    assert.equal(ls.getItem("theme"), null);
+    ls.setItem("theme", "dark");
+    ls.setItem("lang", "en");
+    ls.order = 1;
+    assert.equal(ls.getItem("theme"), "dark");
+    assert.equal(ls.getItem("order"), null, "named access is not storage");
+    assert.equal(ls.length, 2);
+    assert.equal(ls.key(0), "theme");
+    assert.equal(ls.key(1), "lang");
+    assert.equal(ls.key(2), null);
+    assert.equal(ls.key(-1), null);
+    assert.equal(sandboxWindow.localStorage, ls, "the same object every time");
+    assert.equal(ss.getItem("theme"), null, "stores do not leak into each other");
+    ss.setItem("theme", "light");
+    assert.equal(ss.getItem("theme"), "light");
+    ls.removeItem("theme");
+    assert.equal(ls.getItem("theme"), null);
+    assert.equal(ls.length, 1);
+    ls.clear();
+    assert.equal(ls.length, 0);
+  });
+
+  it("leaves real storage and a real Service Worker container alone outside the sandbox", async () => {
+    const realStorage = { getItem: () => "native", setItem() {} };
+    const registrations = [];
+    const container = { addEventListener() {}, register(url) { registrations.push(url); return Promise.resolve({ scope: "/real" }); } };
+    const sandboxWindow = { location: frameLocation(), localStorage: realStorage, URL };
+    const navigatorObj = { serviceWorker: container };
+    vm.runInContext(renderBridgeScript(BASE, "http://127.0.0.1:7700"), createContext({ navigatorObj, window: sandboxWindow, documentObj: {} }));
+
+    assert.equal(sandboxWindow.localStorage, realStorage);
+    // The container is the real one; only registration is refused, so Hearth's /sw.js
+    // can never take over a scope on the OpenClaw Control UI origin.
+    assert.equal(navigatorObj.serviceWorker, container);
+    assert.equal(typeof container.addEventListener, "function");
+    const reg = await container.register("/sw.js");
+    assert.equal(reg.scope, `${GATEWAY}${BASE}/`);
+    assert.deepEqual(registrations, []);
   });
 });
 
@@ -1135,6 +1547,20 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         res.end(`body{background:url(/bg.png)}`);
         return;
       }
+      if (req.url === "/logo.svg") {
+        res.writeHead(200, { "Content-Type": "image/svg+xml" });
+        res.end(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`);
+        return;
+      }
+      if (req.url === "/creds") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Credentials": "true",
+          "Access-Control-Max-Age": "600",
+        });
+        res.end("{}");
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
@@ -1196,6 +1622,22 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       const cssRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/app.css`);
       assert.equal(cssRes.status, 200);
       assert.ok(cssRes.body.includes(`url(${base}/__ext/${encodedExt}/bg.png)`));
+
+      // A scriptable document from another origin — an SVG here — is sandboxed and
+      // un-sniffable too, so opening one as a page never runs it with the gateway's origin.
+      const svgRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/logo.svg`);
+      assert.equal(svgRes.status, 200);
+      assert.match(String(svgRes.headers["content-security-policy"]), /^sandbox allow-scripts/);
+      assert.ok(!String(svgRes.headers["content-security-policy"]).includes("allow-same-origin"));
+      assert.equal(svgRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(svgRes.headers["referrer-policy"], "no-referrer");
+      assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+
+      // CORS for the embed is the proxy's ("*" and no credentials); the upstream's is not relayed.
+      const credsRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/creds`);
+      assert.equal(credsRes.headers["access-control-allow-origin"], "*");
+      assert.equal(credsRes.headers["access-control-allow-credentials"], undefined);
+      assert.equal(credsRes.headers["access-control-max-age"], undefined);
 
       // POST on /__ext/ is rejected (read-only)
       const postRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`, { method: "POST" });
@@ -1318,11 +1760,14 @@ describe("gateway feature operations through the OpenClaw SDK", () => {
   async function loadPlugin({ configUrl = "", stateDir } = {}) {
     const plugin = (await import("../dist/index.js")).default;
     const actions = new Map();
+    const routes = [];
     const api = {
       id: "hearth",
       pluginConfig: configUrl ? { url: configUrl } : {},
       runtime: { state: { resolveStateDir: () => stateDir } },
-      registerHttpRoute() {},
+      registerHttpRoute(route) {
+        routes.push(route);
+      },
       registerService() {},
       session: {
         controls: {
@@ -1334,7 +1779,7 @@ describe("gateway feature operations through the OpenClaw SDK", () => {
     };
     plugin.register(api);
     const invoke = (actionId, payload = {}) => actions.get(actionId).handler({ payload });
-    return { actions, invoke };
+    return { actions, invoke, routes };
   }
 
   async function closedPortUrl() {
@@ -1435,6 +1880,89 @@ describe("gateway feature operations through the OpenClaw SDK", () => {
       await closeServer(fakeHearth);
       fs.rmSync(stateDir, { recursive: true, force: true });
       fs.rmSync(deadStateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders the client context a session was minted with into the embed's CSP and bridge", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-hearth-ops-"));
+    const fakeHearth = http.createServer((req, res) => {
+      if (req.url === "/healthz") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok" }));
+        return;
+      }
+      if (req.url === "/api/version") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: "v0.1.0" }));
+        return;
+      }
+      if (req.url === "/") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'self'; connect-src 'self'",
+        });
+        res.end(`<!doctype html><html><head></head><body>hearth</body></html>`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const hearthUrl = await listenServer(fakeHearth);
+    const { invoke, routes } = await loadPlugin({ configUrl: hearthUrl, stateDir });
+    const proxyRoute = routes.find((route) => route.path === "/_openclaw_hearth");
+    assert.ok(proxyRoute, "the plugin registers its proxy route");
+    assert.equal(proxyRoute.auth, "plugin");
+    const server = http.createServer((req, res) => {
+      void proxyRoute.handler(req, res).then((handled) => {
+        if (!handled) {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+    });
+    const origin = await listenServer(server);
+    const EMBED_SANDBOX =
+      "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals";
+    try {
+      // The contract admits only a well-formed context: a known scheme, no unknown fields.
+      for (const client of [{ scheme: "purple" }, { extra: true }, { tokens: { card: 42 } }, { origin: 7 }]) {
+        const rejected = await invoke("mint_session", { locale: "en", client });
+        assert.equal(rejected.ok, false, JSON.stringify(client));
+        assert.equal(rejected.code, "INVALID_INPUT");
+      }
+
+      const minted = await invoke("mint_session", {
+        locale: "en",
+        client: { origin: "http://127.0.0.1:18789", scheme: "dark", tokens: { card: "#123456", accent: "red; }" } },
+      });
+      assert.equal(minted.ok, true);
+      const page = await httpRequest(`${origin}${minted.result.proxyUrl}`, { headers: { Origin: "null" } });
+      assert.equal(page.status, 200);
+      const csp = String(page.headers["content-security-policy"]);
+      assert.ok(csp.startsWith(`${EMBED_SANDBOX}; `));
+      assert.ok(csp.includes("connect-src 'self' http://127.0.0.1:18789"));
+      assert.ok(!csp.includes("allow-same-origin"));
+      assert.equal(page.headers["access-control-allow-origin"], "null");
+      const bridge = await httpRequest(`${origin}${minted.result.proxyUrl.replace(/\/$/, "")}/__bridge.js`);
+      assert.match(bridge.body, /var HOST_SCHEME = "dark";/);
+      assert.match(bridge.body, /var HOST_TOKENS = \{"card":"#123456"\};/);
+      assert.ok(!bridge.body.includes("accent"), "a value that is not a plain colour is dropped");
+
+      // A connect request carries the context the same way.
+      const connected = await invoke("connect", {
+        url: hearthUrl,
+        locale: "en",
+        client: { origin: "https://nas.ts.net:8443", scheme: "light" },
+      });
+      assert.equal(connected.result.ok, true);
+      const page2 = await httpRequest(`${origin}${connected.result.proxyUrl}`);
+      assert.ok(String(page2.headers["content-security-policy"]).includes("'self' https://nas.ts.net:8443"));
+      const bridge2 = await httpRequest(`${origin}${connected.result.proxyUrl.replace(/\/$/, "")}/__bridge.js`);
+      assert.match(bridge2.body, /var HOST_SCHEME = "light";/);
+    } finally {
+      await closeServer(server);
+      await closeServer(fakeHearth);
+      fs.rmSync(stateDir, { recursive: true, force: true });
     }
   });
 });

@@ -37,6 +37,22 @@ export const HearthErrorInfoSchema = Type.Object(
 /** BCP 47 language tag supplied by the Control UI (`host.locale`). */
 export const HearthLocaleInputSchema = Type.Optional(Type.String({ minLength: 2, maxLength: 35 }));
 
+/**
+ * What the Control UI knows about itself and the gateway needs to render the embedded
+ * Hearth for it: where the Control UI is served from, and how it looks right now.
+ */
+export const HearthClientContextSchema = Type.Object(
+  {
+    /** Origin the browser shows for the Control UI (`window.location.origin`). */
+    origin: Type.Optional(Type.String({ minLength: 8, maxLength: 300 })),
+    /** Color scheme the Control UI is shown in. */
+    scheme: Type.Optional(Type.Union([Type.Literal("dark"), Type.Literal("light")])),
+    /** OpenClaw palette as CSS custom property values, keyed by Hearth token name. */
+    tokens: Type.Optional(Type.Record(Type.String(), Type.String({ maxLength: 160 }))),
+  },
+  { additionalProperties: false },
+);
+
 export const HearthStatusOutputSchema = Type.Object(
   {
     state: HearthStateSchema,
@@ -84,8 +100,12 @@ export const contract = defineFeatureContract({
     },
     mint_session: {
       kind: "action",
-      description: "Verify the active Hearth connection and mint a same-origin proxy session URL.",
-      input: Type.Object({ locale: HearthLocaleInputSchema }, { additionalProperties: false }),
+      description:
+        "Verify the active Hearth connection and mint a same-origin proxy session URL for the embedded, sandboxed Hearth.",
+      input: Type.Object(
+        { locale: HearthLocaleInputSchema, client: Type.Optional(HearthClientContextSchema) },
+        { additionalProperties: false },
+      ),
       output: HearthSessionOutputSchema,
     },
     connect: {
@@ -95,6 +115,7 @@ export const contract = defineFeatureContract({
         {
           url: Type.String({ minLength: 1, maxLength: 512 }),
           locale: HearthLocaleInputSchema,
+          client: Type.Optional(HearthClientContextSchema),
         },
         { additionalProperties: false },
       ),

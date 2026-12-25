@@ -139,6 +139,26 @@ function readHostPaletteTokens(): Record<string, string> {
   return tokens;
 }
 
+/**
+ * What the gateway needs to render the embedded Hearth for this Control UI. The frame is an
+ * opaque-origin sandbox: it cannot look at its parent, so where this page is served from
+ * (for its CSP) and how it looks right now (for its first paint) travel with the session.
+ */
+function describeClientContext(): {
+  origin: string;
+  scheme: "dark" | "light";
+  tokens: Record<string, string>;
+} {
+  return {
+    origin: window.location.origin,
+    scheme: detectHostColorScheme(),
+    tokens: readHostPaletteTokens(),
+  };
+}
+
+/** Upper bound for a prompt handed over from the embedded Hearth, in characters. */
+const MAX_HANDOFF_PROMPT_CHARS = 200_000;
+
 function createHearthMarkSvg(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -651,6 +671,7 @@ export default defineControlUiPlugin({
             const next = (await feature.invoke("connect", {
               url: trimmed,
               locale: host.locale || undefined,
+              client: describeClientContext(),
             })) as SessionSnapshot;
             if (next.ok) return { ok: true, snapshot: next };
             return { ok: false, failure: { info: next.errorInfo, message: next.error } };
@@ -1113,13 +1134,17 @@ export default defineControlUiPlugin({
         const postHostThemeToFrame = () => {
           if (!activeFrame?.contentWindow) return;
           try {
+            // The frame is sandboxed without `allow-same-origin`, so its origin is opaque
+            // ("null") and a concrete target origin would never match: the message would be
+            // dropped. Only the theme name and palette colours travel this way — nothing
+            // secret — so "*" is safe here; the frame checks who the message came from.
             activeFrame.contentWindow.postMessage(
               {
                 type: "openclaw-hearth:host-theme",
                 scheme: detectHostColorScheme(),
                 tokens: readHostPaletteTokens(),
               },
-              window.location.origin,
+              "*",
             );
           } catch {
             // Ignore cross-frame timing errors before initial load
@@ -1160,6 +1185,15 @@ export default defineControlUiPlugin({
           frame.tabIndex = -1;
           frame.src = snapshot.proxyUrl;
           frame.title = snapshot.displayName || "Hearth";
+          // Sandboxed without `allow-same-origin`: the embedded Hearth — and anything it
+          // goes on to load — runs with an opaque origin, so upstream content can never act
+          // with the Control UI's origin. It gets no shared storage, no gateway credentials
+          // and no access to this document; scripts, forms, downloads, modals and popups
+          // (which escape the sandbox) keep working.
+          frame.setAttribute(
+            "sandbox",
+            "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals",
+          );
           frame.setAttribute("allow", "clipboard-write");
           frame.setAttribute("referrerpolicy", "no-referrer");
 
@@ -1216,6 +1250,7 @@ export default defineControlUiPlugin({
           try {
             const next = (await feature.invoke("mint_session", {
               locale: host.locale || undefined,
+              client: describeClientContext(),
             })) as SessionSnapshot;
             if (context.signal.aborted) return;
             snapshot = next;
@@ -1243,10 +1278,13 @@ export default defineControlUiPlugin({
 
         const onWindowMessage = (event: MessageEvent) => {
           if (context.signal.aborted) return;
-          if (event.origin !== window.location.origin) return;
+          // The embedded Hearth is sandboxed without `allow-same-origin`, so every message
+          // it sends reports the opaque origin "null". Anything else — another window, or a
+          // message with a real origin — is not the embedded Hearth, whatever it claims.
+          if (event.origin !== "null") return;
           if (!activeFrame || event.source !== activeFrame.contentWindow) return;
           const data = event.data as { type?: unknown; prompt?: unknown } | null;
-          if (!data) return;
+          if (!data || typeof data !== "object") return;
           if (data.type === "openclaw-hearth:session-expired") {
             const now = Date.now();
             if (loading || now - lastAutoRecoverAt < 5000) return;
@@ -1258,8 +1296,10 @@ export default defineControlUiPlugin({
             return;
           }
           if (data.type !== "openclaw-hearth:open-prompt") return;
-          if (typeof data.prompt !== "string" || !data.prompt.trim()) return;
-          void openNewChatWithPrompt(context.host, data.prompt, showToast);
+          if (typeof data.prompt !== "string") return;
+          const prompt = data.prompt.trim();
+          if (!prompt || prompt.length > MAX_HANDOFF_PROMPT_CHARS) return;
+          void openNewChatWithPrompt(context.host, prompt, showToast);
         };
 
         window.addEventListener("message", onWindowMessage);
