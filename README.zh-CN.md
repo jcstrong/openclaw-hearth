@@ -64,7 +64,7 @@ openclaw plugins install .
 
 ```bash
 npm pack --pack-destination /tmp
-openclaw plugins install npm-pack:/tmp/openclaw-hearth-0.1.1.tgz --force
+openclaw plugins install npm-pack:/tmp/openclaw-hearth-0.1.2.tgz --force
 openclaw plugins inspect hearth --runtime --json
 ```
 
