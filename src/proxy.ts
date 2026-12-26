@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
+import { Readable, Transform } from "node:stream";
+import { pipeline as streamPipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import {
   HOST_TOKEN_KEYS,
@@ -31,6 +33,18 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWLIST_REFRESH_COOLDOWN_MS = 3000;
 const MAX_SESSIONS = 32;
 const MAX_REWRITE_BYTES = 8 * 1024 * 1024;
+/** Decoded (content-encoding removed) body the proxy holds for one response. */
+const MAX_DECODED_BYTES = 8 * 1024 * 1024;
+/** Body the proxy produces for one response after rewriting. */
+const MAX_REWRITTEN_BYTES = 16 * 1024 * 1024;
+/** Whole budget for reading, decoding and rewriting one upstream response. */
+const DEFAULT_REWRITE_DEADLINE_MS = 10_000;
+/**
+ * Compressed upstream responses decoded at the same time. The proxy asks for uncompressed
+ * responses wherever it rewrites, so a compressed body is the exception; the gate is one a
+ * hostile upstream pays, not the home screen's own assets.
+ */
+const DEFAULT_MAX_CONCURRENT_DECODES = 4;
 /** Idle limit for an ordinary upstream request (connect, headers, body). */
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 12_000;
 /**
@@ -138,6 +152,10 @@ export interface ProxyHandlerOptions {
   upstreamTimeoutMs?: number;
   /** Idle timeout for `text/event-stream` upstream responses, in milliseconds. */
   sseIdleTimeoutMs?: number;
+  /** Whole budget for reading, decoding and rewriting one upstream response, in milliseconds. */
+  rewriteDeadlineMs?: number;
+  /** Compressed upstream responses decoded at the same time. */
+  maxConcurrentDecodes?: number;
 }
 
 /** The http(s) origin of `targetUrl`, or "" when it is not one. */
@@ -545,20 +563,13 @@ function renderExternalBridgeScript(extBase: string, scheme: ExternalColorScheme
 `;
 }
 
-function decodeBody(buf: Buffer, encodingHeader: string | string[] | undefined): Buffer {
-  const encoding = String(encodingHeader ?? "").toLowerCase().trim();
-  if (encoding === "gzip") return zlib.gunzipSync(buf);
-  if (encoding === "br") return zlib.brotliDecompressSync(buf);
-  if (encoding === "deflate") return zlib.inflateSync(buf);
-  return buf;
-}
-
 async function handleExternalEmbedProxy(
   req: IncomingMessage,
   res: ServerResponse,
   sessions: ProxySessionStore,
   sess: ProxySession,
   upstreamTimeoutMs: number,
+  budget: RewriteBudget,
   sessionBase: string,
   scheme: ExternalColorScheme,
   encodedOrigin: string,
@@ -730,13 +741,23 @@ async function handleExternalEmbedProxy(
           };
 
           if (shouldRewrite) {
-            collectResponseBody(upstreamRes, MAX_REWRITE_BYTES)
-              .then((buf) => {
-                const rawText = decodeBody(buf, upstreamRes.headers["content-encoding"]).toString("utf8");
+            budget
+              .run((signal) =>
+                budget.decode(
+                  (inner) => collectResponseBody(upstreamRes, MAX_REWRITE_BYTES, inner),
+                  upstreamRes.headers["content-encoding"],
+                  signal,
+                ),
+              )
+              .then(({ decoded }) => {
+                const rawText = decoded.toString("utf8");
                 const rewritten = isHtml
                   ? rewriteExternalHtml(rawText, extBase, scheme)
                   : rewriteExternalCss(rawText, extBase, scheme);
                 const outBuf = Buffer.from(rewritten, "utf8");
+                if (outBuf.byteLength > MAX_REWRITTEN_BYTES) {
+                  throw new ProxyResponseError({ code: "proxy.too_large" });
+                }
                 res.statusCode = status;
                 copyExtHeaders(true);
                 res.setHeader("Content-Length", String(outBuf.byteLength));
@@ -744,13 +765,18 @@ async function handleExternalEmbedProxy(
                 done();
               })
               .catch((err) => {
-                respondProxyError(
-                  res,
-                  502,
-                  "ext_proxy_error",
-                  proxyErrorDetail(err, "ext_proxy_error"),
-                  locale,
-                );
+                const bounded = boundedProcessingFailure(err);
+                if (bounded) {
+                  respondProxyError(res, bounded.status, bounded.code, {}, locale);
+                } else {
+                  respondProxyError(
+                    res,
+                    502,
+                    "ext_proxy_error",
+                    proxyErrorDetail(err, "ext_proxy_error"),
+                    locale,
+                  );
+                }
                 done();
               });
             return;
@@ -924,10 +950,43 @@ function respondProxyError(
   res.end(body);
 }
 
-function collectResponseBody(upstreamRes: IncomingMessage, maxBytes: number): Promise<Buffer> {
+/** Wire status and code for a bounded-processing failure, else null for other errors. */
+function boundedProcessingFailure(err: unknown): { status: number; code: string } | null {
+  if (!(err instanceof ProxyResponseError)) return null;
+  switch (err.info.code) {
+    case "proxy.busy":
+      return { status: 503, code: "busy" };
+    case "proxy.slow_upstream":
+      return { status: 504, code: "slow_upstream" };
+    case "proxy.too_large":
+      return { status: 502, code: "too_large" };
+    default:
+      return null;
+  }
+}
+
+/** Reads an upstream body up to `maxBytes`; a response past the limit is cut off, not read. */
+function collectResponseBody(
+  upstreamRes: IncomingMessage,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    const settle = (outcome: () => void) => {
+      signal.removeEventListener("abort", onAbort);
+      outcome();
+    };
+    const onAbort = () => {
+      upstreamRes.destroy();
+      settle(() => reject(signal.reason));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
     upstreamRes.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
@@ -937,9 +996,129 @@ function collectResponseBody(upstreamRes: IncomingMessage, maxBytes: number): Pr
       }
       chunks.push(chunk);
     });
-    upstreamRes.on("end", () => resolve(Buffer.concat(chunks)));
-    upstreamRes.on("error", reject);
+    upstreamRes.on("end", () => settle(() => resolve(Buffer.concat(chunks))));
+    upstreamRes.on("error", (err) => settle(() => reject(err)));
   });
+}
+
+/** An upstream body as received, and the same body with its content-encoding removed. */
+interface DecodedBody {
+  received: Buffer;
+  decoded: Buffer;
+}
+
+type CompressedEncoding = "gzip" | "deflate" | "br";
+
+function isCompressedEncoding(encoding: string): encoding is CompressedEncoding {
+  return encoding === "gzip" || encoding === "deflate" || encoding === "br";
+}
+
+/**
+ * Inflates an in-memory body through a stream, counting the bytes it emits: decoding stops
+ * as soon as the decoded output passes `maxBytes`, however small the input was. `pipeline`
+ * destroys every stream when the limit, the deadline or an error ends it.
+ */
+async function inflate(
+  compressed: Buffer,
+  encoding: CompressedEncoding,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  const once = (decompressor: Transform): Promise<Buffer> => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const limiter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          callback(new ProxyResponseError({ code: "proxy.too_large" }));
+          return;
+        }
+        chunks.push(chunk);
+        callback(null);
+      },
+    });
+    return streamPipeline(Readable.from([compressed]), decompressor, limiter, { signal }).then(
+      () => Buffer.concat(chunks),
+    );
+  };
+  try {
+    return await once(
+      encoding === "gzip"
+        ? zlib.createGunzip()
+        : encoding === "br"
+          ? zlib.createBrotliDecompress()
+          : zlib.createInflate(),
+    );
+  } catch (err) {
+    // "deflate" in the wild is sometimes a raw stream without the zlib wrapper.
+    if (encoding === "deflate" && (err as NodeJS.ErrnoException)?.code === "Z_DATA_ERROR") {
+      return once(zlib.createInflateRaw());
+    }
+    throw err;
+  }
+}
+
+/**
+ * What one upstream response may cost the gateway while it is read, decoded and rewritten.
+ *
+ * Decoding is the attack surface: a few kilobytes of gzip can inflate to gigabytes, and
+ * doing it synchronously would hand the gateway's event loop to the upstream. So bodies
+ * are decoded off the event loop, under bounds that do not depend on the compressed size:
+ * every response that is read for rewriting gets a deadline, the decoded output is cut
+ * off at a fixed size, and only a few compressed responses are read and decoded at once.
+ */
+export class RewriteBudget {
+  private decoding = 0;
+
+  constructor(
+    private readonly maxConcurrentDecodes: number = DEFAULT_MAX_CONCURRENT_DECODES,
+    private readonly deadlineMs: number = DEFAULT_REWRITE_DEADLINE_MS,
+  ) {}
+
+  /** Runs `work` under the deadline; its signal aborts when the deadline passes. */
+  run<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new ProxyResponseError({ code: "proxy.slow_upstream" })),
+      this.deadlineMs,
+    );
+    timer.unref?.();
+    return work(controller.signal)
+      .catch((err: unknown) => {
+        throw controller.signal.aborted ? (controller.signal.reason ?? err) : err;
+      })
+      .finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Reads one upstream response and decodes it. An uncompressed body is only read; a
+   * compressed one is read and decoded inside the concurrency gate.
+   */
+  decode(
+    read: (signal: AbortSignal) => Promise<Buffer>,
+    encodingHeader: string | string[] | undefined,
+    signal: AbortSignal,
+  ): Promise<DecodedBody> {
+    const encoding = String(Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader ?? "")
+      .toLowerCase()
+      .trim();
+    if (!isCompressedEncoding(encoding)) {
+      return read(signal).then((received) => ({ received, decoded: received }));
+    }
+    if (this.decoding >= this.maxConcurrentDecodes) {
+      return Promise.reject(new ProxyResponseError({ code: "proxy.busy" }));
+    }
+    this.decoding += 1;
+    return read(signal)
+      .then(async (received) => ({
+        received,
+        decoded: await inflate(received, encoding, MAX_DECODED_BYTES, signal),
+      }))
+      .finally(() => {
+        this.decoding -= 1;
+      });
+  }
 }
 
 export function createHearthProxyHandler(
@@ -948,6 +1127,7 @@ export function createHearthProxyHandler(
 ) {
   const upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
   const sseIdleTimeoutMs = options.sseIdleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
+  const budget = new RewriteBudget(options.maxConcurrentDecodes, options.rewriteDeadlineMs);
 
   return async function handleHearthProxy(
     req: IncomingMessage,
@@ -1057,6 +1237,7 @@ export function createHearthProxyHandler(
         sessions,
         sess,
         upstreamTimeoutMs,
+        budget,
         sessionBase,
         scheme,
         extMatch[2],
@@ -1219,10 +1400,16 @@ export function createHearthProxyHandler(
           };
 
           if (shouldSniffApps && status === 200 && contentType.includes("application/json")) {
-            collectResponseBody(upstreamRes, MAX_REWRITE_BYTES)
-              .then((buf) => {
+            budget
+              .run((signal) =>
+                budget.decode(
+                  (inner) => collectResponseBody(upstreamRes, MAX_REWRITE_BYTES, inner),
+                  upstreamRes.headers["content-encoding"],
+                  signal,
+                ),
+              )
+              .then(({ received, decoded }) => {
                 try {
-                  const decoded = decodeBody(buf, upstreamRes.headers["content-encoding"]);
                   const parsedJson: unknown = JSON.parse(decoded.toString("utf8"));
                   sessions.updateAllowedExternalOrigins(
                     sid,
@@ -1233,27 +1420,39 @@ export function createHearthProxyHandler(
                 }
                 res.statusCode = status;
                 copyHeaders(false);
-                res.setHeader("Content-Length", String(buf.byteLength));
-                res.end(buf);
+                res.setHeader("Content-Length", String(received.byteLength));
+                res.end(received);
                 done();
               })
-              .catch(() => {
-                respondProxyError(
-                  res,
-                  502,
-                  "hearth_proxy_error",
-                  { messageCode: "apps_read_failed" },
-                  locale,
-                );
+              .catch((err) => {
+                const bounded = boundedProcessingFailure(err);
+                if (bounded) {
+                  respondProxyError(res, bounded.status, bounded.code, {}, locale);
+                } else {
+                  respondProxyError(
+                    res,
+                    502,
+                    "hearth_proxy_error",
+                    { messageCode: "apps_read_failed" },
+                    locale,
+                  );
+                }
                 done();
               });
             return;
           }
 
           if (needsHtmlRewrite) {
-            collectResponseBody(upstreamRes, MAX_REWRITE_BYTES)
-              .then((buf) => {
-                const rawText = decodeBody(buf, upstreamRes.headers["content-encoding"]).toString("utf8");
+            budget
+              .run((signal) =>
+                budget.decode(
+                  (inner) => collectResponseBody(upstreamRes, MAX_REWRITE_BYTES, inner),
+                  upstreamRes.headers["content-encoding"],
+                  signal,
+                ),
+              )
+              .then(({ decoded }) => {
+                const rawText = decoded.toString("utf8");
                 let rewritten = rawText;
                 if (rewriteKind === "main") {
                   rewritten = rewriteMainHtml(rawText, sessionBase);
@@ -1263,6 +1462,9 @@ export function createHearthProxyHandler(
                   rewritten = rewriteWidgetText(rawText, sessionBase);
                 }
                 const outBuf = Buffer.from(rewritten, "utf8");
+                if (outBuf.byteLength > MAX_REWRITTEN_BYTES) {
+                  throw new ProxyResponseError({ code: "proxy.too_large" });
+                }
                 res.statusCode = status;
                 copyHeaders(true);
                 res.setHeader("Content-Length", String(outBuf.byteLength));
@@ -1270,13 +1472,18 @@ export function createHearthProxyHandler(
                 done();
               })
               .catch((err) => {
-                respondProxyError(
-                  res,
-                  502,
-                  "hearth_proxy_error",
-                  proxyErrorDetail(err, "rewrite_failed"),
-                  locale,
-                );
+                const bounded = boundedProcessingFailure(err);
+                if (bounded) {
+                  respondProxyError(res, bounded.status, bounded.code, {}, locale);
+                } else {
+                  respondProxyError(
+                    res,
+                    502,
+                    "hearth_proxy_error",
+                    proxyErrorDetail(err, "rewrite_failed"),
+                    locale,
+                  );
+                }
                 done();
               });
             return;

@@ -7,7 +7,7 @@
 - **原生左侧栏入口**：在 OpenClaw 左侧栏新增独立的 **Hearth** 图标（`assets/navigation-icon.svg`），点击即可在 OpenClaw 内打开完整的正式版 Hearth 主屏。
 - **零配置本机自动检测**：OpenClaw 与 Hearth 运行在同一台机器上时，自动探测 `http://127.0.0.1:7700`（或 `HEARTH_URL`）并立即进入主屏。
 - **引导式连接与安装**：本机尚未运行 Hearth 时，显示简洁的引导页，既可以连接局域网 / Tailscale 上已有的 Hearth，也可以让 OpenClaw 通过官方 Hearth Skill（`https://gethearth.pages.dev/skill.md`）自动安装。
-- **一键把提示词交给新的 OpenClaw 会话**：在 Hearth 内点击任意 **「复制给 Agent 的提示词」**按钮（接入 Agent、发布应用、制作/修改组件、制作交互预览、制作图标、适配应用）时，自动新建 OpenClaw 会话并把完整提示词填进输入框；无论 Hearth 以中文（`【Hearth 任务】`）还是英文（`[Hearth Task]`）标注提示词均可。
+- **经你确认后把提示词交给新的 OpenClaw 会话**：在 Hearth 内点击任意 **「复制给 Agent 的提示词」**按钮（接入 Agent、发布应用、制作/修改组件、制作交互预览、制作图标、适配应用）时，OpenClaw 会请求新建会话并把完整提示词填进输入框。OpenClaw 会显示是哪个 Hearth 提出的、提示词是什么，只有你确认后才打开会话——嵌入的 Hearth 属于上游内容，不会被直接采信。无论 Hearth 以中文（`【Hearth 任务】`）还是英文（`[Hearth Task]`）标注提示词均可。
 - **同源网关代理**：通过需鉴权的同源 OpenClaw Gateway 代理（`/_openclaw_hearth/s/<session>/`）加载 Hearth、其 SSE 事件流、官方内置页面（`/apps/system/`、`/apps/containers/`）与沙箱组件 iframe（`/w/...`），避免 localhost 或 Tailscale HTTPS 下的 Mixed Content / CORS 问题。
 - **内置 Hearth Skill**：随插件附带 `skills/hearth/SKILL.md`，OpenClaw Agent 开箱即了解 Hearth 的安装、MCP 接入、发布与组件验收规范。
 - **跟随 OpenClaw 的语言**：插件没有独立的语言设置。界面提供英文、简体中文、繁体中文；错误信息、代理与内嵌的 Hearth 均跟随 OpenClaw Control UI 的语言（见[语言](#语言)）。
@@ -85,7 +85,8 @@ clawhub package publish .
 - 每个上游请求都有空闲超时；SSE 事件流则改为按丢失的心跳次数来限定，沉默的上游不会让请求一直挂着。
 - 嵌入的 Hearth 运行在**不透明 origin 的沙箱**里（iframe 的 `sandbox` 属性不含 `allow-same-origin`，并且代理对每一种浏览器可能当作可执行文档解析的响应——HTML，也包括 SVG、XHTML 等——都下发 CSP `sandbox`）。因此上游内容绝不会以 Control UI 的 origin 运行：拿不到网关凭据或 Cookie，没有共享存储，也读不到 Control UI 文档。上游自己的 CSP 保留在沙箱之后，其中的 `'self'` 会被显式改写为 Control UI 的 origin，因为在 WebKit 下不透明 origin 的文档里 `connect-src` 的 `'self'` 并不匹配。
 - 帧与 Control UI 之间只通过 `postMessage` 通信：Control UI 把主题与调色板发给它所嵌入的那个帧，并且只接受来自该帧、来自不透明 origin（`null`）的消息；帧只接受来自网关自身 origin 的嵌入者发来的主题消息。来自帧的请求以 `Access-Control-Allow-Origin: null` 响应，且绝不带凭据；为其写操作授权的是路径中的会话 id。
-- 只有在用户正在激活页面（点击）期间，才会把提示词交接给 OpenClaw。页面自行复制提示词时，只会是一次普通的剪贴板写入，不会新建会话。
+- 来自嵌入 Hearth 的提示词绝不会自行创建会话。帧是不可信的上游内容，它的消息只是一份**提案**：Control UI 显示提案来自哪个 Hearth 以及提示词全文，只有在 Control UI 里由用户确认后，才新建会话——提示词只是一份草稿，绝不会自动发送。同一时间只保留一份待确认的提案，反复请求会被限速，而且只有可识别的 Hearth Agent 提示词才能被提出。（帧内另有一道「仅用户点击时才转发」的检查，那是纵深防御，不是同意本身。）
+- 代理解码与改写的内容是有界的。上游响应体在事件循环之外以流方式解码，无论压缩后多小，解压输出超过固定大小即被截断；同时解码的数量受限，每个这样的响应都有处理时限——被攻破的上游无法用压缩炸弹耗尽网关。
 - 代理响应设置 `Referrer-Policy: no-referrer` 与 `X-Content-Type-Options: nosniff`，打开外部地址时使用 `noopener,noreferrer`。
 - 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
 

@@ -16,6 +16,12 @@ export const zhTW: Record<MessageKey, string> = {
 
   "chat.createFailed": "無法建立新對話",
   "chat.copiedFallback": "提示詞已複製到剪貼簿，但無法自動開啟新對話（{detail}）",
+  "handoff.title": "Hearth 請求新增對話",
+  "handoff.from": "來自：{name}（{host}）",
+  "handoff.fromUnknown": "來自：內嵌的 Hearth",
+  "handoff.note": "提示詞只會填入新對話的輸入框，在你傳送之前不會有任何內容被送出。",
+  "handoff.confirm": "新增對話",
+  "handoff.dismiss": "忽略",
 
   "settings.title": "Hearth 連線設定",
   "settings.currentUrl": "目前網址",
@@ -43,7 +49,7 @@ export const zhTW: Record<MessageKey, string> = {
   "onboarding.connectUrlAria": "Hearth 伺服器網址",
   "onboarding.connectBtn": "連線 Hearth",
   "onboarding.connectHint":
-    "提示：連線後將經由 OpenClaw Gateway 同源代理載入正式版 Hearth，點擊主畫面內的「複製給 Agent 的提示詞」會自動跳到 OpenClaw 新建對話並填好提示詞。",
+    "提示：連線後將經由 OpenClaw Gateway 同源代理載入正式版 Hearth。點擊主畫面內的「複製給 Agent 的提示詞」後，OpenClaw 會請你確認，確認後才新增對話並填好提示詞。",
   "onboarding.installTitle": "2. 還沒有安裝正式版 Hearth？",
   "onboarding.installBadge": "建議交給 OpenClaw 安裝",
   "onboarding.installDesc":
@@ -93,6 +99,8 @@ export const zhTW: Record<MessageKey, string> = {
   "error.proxy.ext_unreachable": "無法連線到外部網站（{message}）",
   "error.proxy.forbidden_origin": "已拒絕跨來源寫入請求",
   "error.proxy.too_large": "上游回應過大，無法改寫",
+  "error.proxy.busy": "正在解碼的 Hearth 回應過多，請稍後再試",
+  "error.proxy.slow_upstream": "Hearth 傳送該回應用時過長",
   "error.proxy.apps_read_failed": "讀取 /api/ui/apps 失敗",
   "error.proxy.rewrite_failed": "改寫 Hearth 回應失敗（{message}）",
   "error.proxy.hearth_unreachable": "無法連線到 Hearth（{message}）",

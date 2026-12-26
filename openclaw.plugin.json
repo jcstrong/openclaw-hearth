@@ -1,7 +1,7 @@
 {
   "id": "hearth",
   "name": "Hearth",
-  "description": "Embed your formal Hearth personal web-app home screen directly in OpenClaw with one-click prompt handoff to new chats.",
+  "description": "Embed your formal Hearth personal web-app home screen directly in OpenClaw with prompt handoff to new chats that you confirm.",
   "version": "0.1.1",
   "categories": [
     "infrastructure"
@@ -40,9 +40,9 @@
   },
   "controlUi": {
     "navigationIcon": "assets/navigation-icon.svg",
-    "entry": "dist/control-ui/a056a29fce8387c96eec71271397456aa4cb25d4ff38267c78dac3b50ff06dd4/index.js",
+    "entry": "dist/control-ui/06091597e78de09ca204b8f9136efe383ddbbc9881276d2d172e319b825bbd61/index.js",
     "styles": [
-      "dist/control-ui/a056a29fce8387c96eec71271397456aa4cb25d4ff38267c78dac3b50ff06dd4/index.css"
+      "dist/control-ui/06091597e78de09ca204b8f9136efe383ddbbc9881276d2d172e319b825bbd61/index.css"
     ]
   },
   "contracts": {

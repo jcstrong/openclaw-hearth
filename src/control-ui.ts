@@ -158,6 +158,28 @@ function describeClientContext(): {
 
 /** Upper bound for a prompt handed over from the embedded Hearth, in characters. */
 const MAX_HANDOFF_PROMPT_CHARS = 200_000;
+/**
+ * What the embedded Hearth may propose to hand over: a Hearth agent prompt, known by its
+ * opening label (Chinese or English). This narrows what can be proposed; it is not what
+ * authorises it — that is the user's decision in this document.
+ */
+const HANDOFF_PROMPT_RE = /^(?:【|\[)\s*Hearth\s*(?:接入|任务|Connect|Task)\s*(?:】|\])/i;
+/** How long a proposal waits for the user's decision before it is dropped. */
+const HANDOFF_TTL_MS = 60_000;
+/** A proposal is shown one at a time, and not more often than this. */
+const HANDOFF_MIN_INTERVAL_MS = 2_000;
+/** Characters of the proposed prompt shown in the confirmation; the rest is cut off. */
+const HANDOFF_PREVIEW_CHARS = 600;
+
+/** A prompt the embedded Hearth asks OpenClaw to place in a new conversation. */
+interface HandoffProposal {
+  prompt: string;
+  /** Hearth instance the embedded frame is connected to, as the user knows it. */
+  sourceName: string;
+  sourceHost: string;
+  /** The frame that proposed it; a proposal outlives neither that frame nor its page. */
+  frame: HTMLIFrameElement;
+}
 
 function createHearthMarkSvg(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
@@ -622,6 +644,137 @@ export default defineControlUiPlugin({
           }, 4000);
         };
 
+        // A prompt handed over from the embedded Hearth.
+        //
+        // The embedded page is not trusted to say that the user asked for this, however it
+        // was clicked: the frame is sandboxed precisely because its content is upstream. Its
+        // message is therefore a proposal. The proposal is shown here, in the Control UI's
+        // own document, with the Hearth it came from and the prompt itself, and a
+        // conversation is created only when the user confirms it here. One proposal waits at
+        // a time, and a page that keeps asking cannot stack them.
+        let pendingHandoff: HandoffProposal | null = null;
+        let lastHandoffAt = 0;
+        let handoffTimer: number | null = null;
+
+        const removeHandoffPrompt = () => {
+          root.querySelector(".openclaw-hearth-handoff-backdrop")?.remove();
+          activePortal?.portalEl.querySelector(".openclaw-hearth-handoff-backdrop")?.remove();
+        };
+
+        const clearHandoff = () => {
+          if (handoffTimer !== null) {
+            window.clearTimeout(handoffTimer);
+            handoffTimer = null;
+          }
+          removeHandoffPrompt();
+          pendingHandoff = null;
+        };
+
+        const confirmHandoff = () => {
+          const proposal = pendingHandoff;
+          if (!proposal) return;
+          clearHandoff();
+          // The frame that proposed it is gone: so is whatever the user was being asked.
+          if (activeFrame !== proposal.frame || !proposal.frame.isConnected) return;
+          // Opens the conversation and puts the prompt in its composer. It stays a draft:
+          // nothing is sent unless the user sends it.
+          void openNewChatWithPrompt(context.host, proposal.prompt, showToast);
+        };
+
+        const renderHandoffPrompt = () => {
+          const proposal = pendingHandoff;
+          if (!proposal || context.signal.aborted) return;
+          removeHandoffPrompt();
+
+          const backdrop = document.createElement("div");
+          backdrop.className = "openclaw-hearth-modal-backdrop openclaw-hearth-handoff-backdrop";
+          const dialog = document.createElement("div");
+          dialog.className = "openclaw-hearth-modal openclaw-hearth-handoff";
+          dialog.setAttribute("role", "alertdialog");
+          dialog.setAttribute("aria-modal", "true");
+          dialog.setAttribute("aria-labelledby", "openclaw-hearth-handoff-title");
+          dialog.setAttribute("aria-describedby", "openclaw-hearth-handoff-note");
+
+          const title = document.createElement("h2");
+          title.id = "openclaw-hearth-handoff-title";
+          title.textContent = t("handoff.title");
+
+          const source = document.createElement("p");
+          source.className = "openclaw-hearth-handoff-source";
+          const sourceName = proposal.sourceName || proposal.sourceHost;
+          const sourceHost = proposal.sourceHost || proposal.sourceName;
+          source.textContent = sourceName
+            ? t("handoff.from", { name: sourceName, host: sourceHost })
+            : t("handoff.fromUnknown");
+
+          const preview = document.createElement("pre");
+          preview.className = "openclaw-hearth-handoff-prompt";
+          preview.setAttribute("tabindex", "0");
+          preview.textContent =
+            proposal.prompt.length > HANDOFF_PREVIEW_CHARS
+              ? `${proposal.prompt.slice(0, HANDOFF_PREVIEW_CHARS)}…`
+              : proposal.prompt;
+
+          const note = document.createElement("p");
+          note.id = "openclaw-hearth-handoff-note";
+          note.className = "openclaw-hearth-handoff-note";
+          note.textContent = t("handoff.note");
+
+          const actions = document.createElement("div");
+          actions.className = "openclaw-hearth-row-actions";
+
+          const confirmBtn = document.createElement("button");
+          confirmBtn.type = "button";
+          confirmBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--primary";
+          confirmBtn.textContent = t("handoff.confirm");
+          confirmBtn.addEventListener("click", confirmHandoff);
+
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.className = "openclaw-hearth-btn openclaw-hearth-btn--sm";
+          dismissBtn.textContent = t("handoff.dismiss");
+          dismissBtn.addEventListener("click", clearHandoff);
+
+          actions.append(confirmBtn, dismissBtn);
+          dialog.append(title, source, preview, note, actions);
+          backdrop.append(dialog);
+          overlayHost().append(backdrop);
+          dialog.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Escape") return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            clearHandoff();
+          });
+          try {
+            confirmBtn.focus({ preventScroll: true });
+          } catch {
+            // Focus is a convenience; the dialog works without it
+          }
+          if (handoffTimer !== null) window.clearTimeout(handoffTimer);
+          handoffTimer = window.setTimeout(clearHandoff, HANDOFF_TTL_MS);
+        };
+
+        const proposeHandoff = (prompt: string) => {
+          if (context.signal.aborted || !activeFrame) return;
+          if (!HANDOFF_PROMPT_RE.test(prompt)) return;
+          const now = Date.now();
+          if (pendingHandoff || now - lastHandoffAt < HANDOFF_MIN_INTERVAL_MS) return;
+          lastHandoffAt = now;
+          let sourceHost = "";
+          try {
+            sourceHost = snapshot?.targetUrl ? new URL(snapshot.targetUrl).host : "";
+          } catch {
+            // An unparsable address still names the instance by its display name
+          }
+          pendingHandoff = {
+            prompt,
+            sourceName: snapshot?.displayName ?? "",
+            sourceHost,
+            frame: activeFrame,
+          };
+          renderHandoffPrompt();
+        };
+
         const describeFailure = (failure: Failure | null): string =>
           failure ? t.error(failure.info, failure.message) : "";
 
@@ -711,6 +864,8 @@ export default defineControlUiPlugin({
           warmCache.clear();
           activePortal = null;
           activeFrame = null;
+          // The frame a pending proposal came from is going away with the portal.
+          clearHandoff();
           root.replaceChildren();
           const center = document.createElement("div");
           center.className = "openclaw-hearth-center";
@@ -1299,7 +1454,8 @@ export default defineControlUiPlugin({
           if (typeof data.prompt !== "string") return;
           const prompt = data.prompt.trim();
           if (!prompt || prompt.length > MAX_HANDOFF_PROMPT_CHARS) return;
-          void openNewChatWithPrompt(context.host, prompt, showToast);
+          // Not an instruction: the embedded page proposes, the user decides here.
+          proposeHandoff(prompt);
         };
 
         window.addEventListener("message", onWindowMessage);
@@ -1327,6 +1483,8 @@ export default defineControlUiPlugin({
           root.lang = nextLocale;
           // Sidebar actions and the composer action pick up their new labels.
           host.ui.invalidate();
+          // A proposal waiting for the user is re-shown in the new language.
+          if (pendingHandoff) renderHandoffPrompt();
           if (loading) {
             renderLoading();
             return;
@@ -1445,12 +1603,13 @@ export default defineControlUiPlugin({
               window.cancelAnimationFrame(layoutRafId);
               layoutRafId = null;
             }
-            layoutObserver?.disconnect();
-            window.removeEventListener("resize", onLayoutEvent);
-            window.removeEventListener("scroll", onLayoutEvent, true);
-            document.removeEventListener("transitionend", onLayoutEvent, true);
-            window.removeEventListener("message", onWindowMessage);
-            unsubscribeHost();
+          layoutObserver?.disconnect();
+          window.removeEventListener("resize", onLayoutEvent);
+          window.removeEventListener("scroll", onLayoutEvent, true);
+          document.removeEventListener("transitionend", onLayoutEvent, true);
+          window.removeEventListener("message", onWindowMessage);
+          clearHandoff();
+          unsubscribeHost();
             themeObserver?.disconnect();
             if (toastTimer !== null) {
               window.clearTimeout(toastTimer);

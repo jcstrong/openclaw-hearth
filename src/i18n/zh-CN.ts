@@ -16,6 +16,12 @@ export const zhCN: Record<MessageKey, string> = {
 
   "chat.createFailed": "未能创建新会话",
   "chat.copiedFallback": "提示词已复制到剪贴板，但未能自动打开新会话（{detail}）",
+  "handoff.title": "Hearth 请求新建会话",
+  "handoff.from": "来自：{name}（{host}）",
+  "handoff.fromUnknown": "来自：嵌入的 Hearth",
+  "handoff.note": "提示词只会填入新会话的输入框，在你发送之前不会有任何内容被提交。",
+  "handoff.confirm": "新建会话",
+  "handoff.dismiss": "忽略",
 
   "settings.title": "Hearth 连接设置",
   "settings.currentUrl": "当前地址",
@@ -43,7 +49,7 @@ export const zhCN: Record<MessageKey, string> = {
   "onboarding.connectUrlAria": "Hearth 服务地址",
   "onboarding.connectBtn": "连接 Hearth",
   "onboarding.connectHint":
-    "提示：连接后将经由 OpenClaw Gateway 同源代理加载正式版 Hearth，点主屏内的「复制给 Agent 的提示词」会自动跳到 OpenClaw 新建会话并填好提示词。",
+    "提示：连接后将经由 OpenClaw Gateway 同源代理加载正式版 Hearth。点主屏内的「复制给 Agent 的提示词」后，OpenClaw 会请你确认，确认后才新建会话并填好提示词。",
   "onboarding.installTitle": "2. 还没有安装正式版 Hearth？",
   "onboarding.installBadge": "推荐交给 OpenClaw 安装",
   "onboarding.installDesc":
@@ -93,6 +99,8 @@ export const zhCN: Record<MessageKey, string> = {
   "error.proxy.ext_unreachable": "无法访问外部站点（{message}）",
   "error.proxy.forbidden_origin": "已拒绝跨源写请求",
   "error.proxy.too_large": "上游响应过大，无法改写",
+  "error.proxy.busy": "正在解码的 Hearth 响应过多，请稍后重试",
+  "error.proxy.slow_upstream": "Hearth 发送该响应用时过长",
   "error.proxy.apps_read_failed": "读取 /api/ui/apps 失败",
   "error.proxy.rewrite_failed": "改写 Hearth 响应失败（{message}）",
   "error.proxy.hearth_unreachable": "无法连接到 Hearth（{message}）",

@@ -20,6 +20,7 @@ import {
   composeEmbedCsp,
   createHearthProxyHandler,
   ProxySessionStore,
+  RewriteBudget,
   isAmbiguousProxyPath,
   isScriptableDocumentType,
   isWriteOriginAllowedFor,
@@ -1025,6 +1026,216 @@ describe("reverse proxy end-to-end", () => {
         `${EMBED_SANDBOX}; default-src 'self' http://a https://a; img-src 'self' http://a https://a data: https:`,
       );
     });
+});
+
+describe("bounded decoding and rewriting", () => {
+  const HTML = `<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"></head><body>${"hearth ".repeat(400)}</body></html>`;
+  const BOMB_HTML = `<!doctype html><html><head><link rel="stylesheet" href="/assets/app.css"></head><body>${"a".repeat(48 * 1024 * 1024)}</body></html>`;
+  const BOMB_JS = `fetch("/api/x");/*${"a".repeat(48 * 1024 * 1024)}*/`;
+  const BOMB_JSON = JSON.stringify([{ id: "x", url: "http://127.0.0.1:1/", preview_url: "http://127.0.0.1:1/", widgets: [{ source: "embed", embed: { url: "http://127.0.0.1:1/", remote_url: "http://127.0.0.1:1/" } }], description: "a".repeat(48 * 1024 * 1024) }]);
+  const compressed = new Map();
+  /** A body compressed with `enc` — "none" sends it as it is. Compression happens once. */
+  function encode(text, enc) {
+    if (enc === "none") return { body: Buffer.from(text, "utf8") };
+    const key = `${enc}:${text.length}`;
+    if (!compressed.has(key)) {
+      const raw = Buffer.from(text, "utf8");
+      let buf; let header = enc;
+      if (enc === "gzip") buf = zlib.gzipSync(raw);
+      else if (enc === "br") buf = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } });
+      else if (enc === "deflate") buf = zlib.deflateSync(raw);
+      else if (enc === "rawdeflate") { buf = zlib.deflateRawSync(raw); header = "deflate"; }
+      else throw new Error(`unknown encoding ${enc}`);
+      compressed.set(key, { body: buf, header });
+    }
+    return compressed.get(key);
+  }
+
+  const closed = [];
+  const upstream = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://upstream");
+    const enc = u.searchParams.get("enc") ?? "none";
+    const send = (text, type) => {
+      const { body, header } = encode(text, enc);
+      res.writeHead(200, { "Content-Type": type, ...(header ? { "Content-Encoding": header } : {}) });
+      res.end(body);
+    };
+    if (u.pathname === "/") return send(HTML, "text/html; charset=utf-8");
+    if (u.pathname === "/w/x.js") return send(`fetch("/api/x");l.href='/w/_kit/kit.css'`, "application/javascript");
+    if (u.pathname === "/api/ui/apps") return send(BOMB_JSON, "application/json");
+    if (u.pathname === "/bomb") return send(BOMB_HTML, "text/html; charset=utf-8");
+    if (u.pathname === "/w/bomb.js") return send(BOMB_JS, "application/javascript");
+    if (u.pathname === "/trickle") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      const timer = setInterval(() => res.write("<p>tick</p>"), 40);
+      req.on("close", () => { clearInterval(timer); closed.push(u.pathname); });
+      return;
+    }
+    if (u.pathname === "/slow-gz") {
+      const { body } = encode(HTML, "gzip");
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip" });
+      res.write(body.subarray(0, 5));
+      setTimeout(() => res.end(body.subarray(5)), 350);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  let upstreamUrl;
+  let server;
+  let origin;
+  let base;
+
+  async function start(handlerOptions) {
+    const sessions = new ProxySessionStore();
+    const handler = createHearthProxyHandler(sessions, handlerOptions);
+    const server = http.createServer((req, res) => {
+      void handler(req, res).then((handled) => {
+        if (!handled) {
+          res.writeHead(404);
+          res.end("unhandled");
+        }
+      });
+    });
+    const serverOrigin = await listenServer(server);
+    const { proxyUrl } = sessions.mint(upstreamUrl);
+    return { server, serverOrigin, path: proxyUrl.replace(/\/$/, "") };
+  }
+
+  before(async () => {
+    upstreamUrl = await listenServer(upstream);
+    ({ server, serverOrigin: origin, path: base } = await start());
+  });
+
+  after(async () => {
+    await closeServer(server);
+    await closeServer(upstream);
+  });
+
+  it("still decodes and rewrites ordinary gzip, Brotli, deflate and raw-deflate bodies", async () => {
+    for (const enc of ["none", "gzip", "br", "deflate", "rawdeflate"]) {
+      const page = await httpRequest(`${origin}${base}/?enc=${enc}`);
+      assert.equal(page.status, 200, `${enc}: status`);
+      assert.equal(page.headers["content-encoding"], undefined, `${enc}: decoded for the client`);
+      assert.equal(page.headers["content-length"], String(Buffer.byteLength(page.body)), `${enc}: length`);
+      assert.ok(page.body.includes(`<script src="${base}/__bridge.js"></script>`), `${enc}: bridge injected`);
+      assert.ok(page.body.includes(`href="${base}/assets/app.css"`), `${enc}: assets rewritten`);
+
+      const script = await httpRequest(`${origin}${base}/w/x.js?enc=${enc}`);
+      assert.equal(script.status, 200, `${enc}: script status`);
+      assert.ok(script.body.includes(`fetch("${base}/api/x")`), `${enc}: script rewritten`);
+    }
+  });
+
+  it("cuts a compressed bomb off by its decoded size, for every encoding and rewritten kind", async () => {
+    for (const enc of ["gzip", "br", "deflate"]) {
+      for (const [path, bomb] of [
+        ["/bomb", BOMB_HTML],
+        ["/api/ui/apps", BOMB_JSON],
+        ["/w/bomb.js", BOMB_JS],
+      ]) {
+        // Tens of kilobytes on the wire, 48 MB once decoded.
+        const onTheWire = encode(bomb, enc).body.byteLength;
+        assert.ok(onTheWire < 200_000, `${enc} ${path}: ${onTheWire} bytes on the wire`);
+        const started = Date.now();
+        const res = await httpRequest(`${origin}${base}${path}?enc=${enc}`, { timeoutMs: 8000 });
+        const elapsed = Date.now() - started;
+        assert.equal(res.status, 502, `${enc} ${path}: ${res.body.slice(0, 120)}`);
+        assert.equal(JSON.parse(res.body).error.code, "too_large", `${enc} ${path}`);
+        assert.ok(elapsed < 6000, `${enc} ${path} answered in ${elapsed}ms`);
+      }
+    }
+  });
+
+  it("keeps serving while bombs are being decoded", async () => {
+    // Timers keep firing on the event loop while several bombs decode at once: the decoding
+    // is streamed off the loop instead of blocking it synchronously.
+    const gaps = [];
+    let last = Date.now();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      gaps.push(now - last - 10);
+      last = now;
+    }, 10);
+    const inFlight = Array.from({ length: 6 }, (_, i) =>
+      httpRequest(`${origin}${base}/bomb?enc=${i % 2 ? "gzip" : "br"}`, { timeoutMs: 8000 }).catch((err) => ({ status: "error", body: String(err) })),
+    );
+    const small = Array.from({ length: 6 }, () => httpRequest(`${origin}${base}/?enc=none`, { timeoutMs: 8000 }));
+    const results = await Promise.all([...inFlight, ...small]);
+    clearInterval(timer);
+    // Four decode at once by default; the other two are turned away without queueing.
+    assert.deepEqual(
+      results.slice(0, 6).map((r) => r.status).sort(),
+      [502, 502, 502, 502, 503, 503],
+    );
+    for (const refused of results.slice(0, 6)) {
+      assert.ok(["too_large", "busy"].includes(JSON.parse(refused.body).error.code), refused.body.slice(0, 120));
+    }
+    assert.ok(results.slice(6).every((r) => r.status === 200 && r.body.includes("__bridge.js")), "every small page is served");
+    const worstGap = Math.max(...gaps);
+    assert.ok(worstGap < 1000, `event loop stayed responsive (worst timer gap ${worstGap}ms over ${gaps.length} ticks)`);
+  });
+
+  it("gives up on a response that trickles past the deadline and closes the upstream", async () => {
+    const slow = await start({ rewriteDeadlineMs: 400 });
+    try {
+      const started = Date.now();
+      const res = await httpRequest(`${slow.serverOrigin}${slow.path}/trickle`, { timeoutMs: 8000 });
+      const elapsed = Date.now() - started;
+      assert.equal(res.status, 504);
+      assert.equal(JSON.parse(res.body).error.code, "slow_upstream");
+      assert.match(JSON.parse(res.body).error.message, /too long/);
+      assert.ok(elapsed >= 350 && elapsed < 4000, `gave up after ${elapsed}ms`);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.ok(closed.includes("/trickle"), "the upstream response was closed, not left streaming");
+    } finally {
+      await closeServer(slow.server);
+    }
+  });
+
+  it("decodes only a few compressed responses at once, and never queues the rest", async () => {
+    const narrow = await start({ maxConcurrentDecodes: 1 });
+    try {
+      const pair = await Promise.all([
+        httpRequest(`${narrow.serverOrigin}${narrow.path}/slow-gz`, { timeoutMs: 8000 }).catch((err) => ({ status: 0, body: String(err) })),
+        httpRequest(`${narrow.serverOrigin}${narrow.path}/slow-gz`, { timeoutMs: 8000 }).catch((err) => ({ status: 0, body: String(err) })),
+      ]);
+      assert.deepEqual(pair.map((r) => r.status).sort(), [200, 503]);
+      const refused = pair.find((r) => r.status === 503);
+      assert.equal(JSON.parse(refused.body).error.code, "busy");
+      const served = pair.find((r) => r.status === 200);
+      assert.ok(served.body.includes("__bridge.js"));
+      // The gate is released: a later request is decoded again.
+      const later = await httpRequest(`${narrow.serverOrigin}${narrow.path}/?enc=gzip`, { timeoutMs: 8000 });
+      assert.equal(later.status, 200);
+    } finally {
+      await closeServer(narrow.server);
+    }
+    // With the default budget both are decoded.
+    const wide = await Promise.all([
+      httpRequest(`${origin}${base}/slow-gz`, { timeoutMs: 8000 }),
+      httpRequest(`${origin}${base}/slow-gz`, { timeoutMs: 8000 }),
+    ]);
+    assert.deepEqual(wide.map((r) => r.status), [200, 200]);
+  });
+
+  it("bounds one rewrite by its deadline and its decode gate directly", async () => {
+    const budget = new RewriteBudget(0, 50);
+    await assert.rejects(
+      budget.run((signal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)))),
+      (err) => err.info?.code === "proxy.slow_upstream",
+    );
+    assert.equal(await new RewriteBudget(1, 1000).run(async () => 42), 42);
+    const identity = await budget.decode(async () => Buffer.from("plain"), "identity", new AbortController().signal);
+    assert.deepEqual({ received: identity.received.toString(), decoded: identity.decoded.toString() }, { received: "plain", decoded: "plain" });
+    const gz = zlib.gzipSync(Buffer.from("hello"));
+    const decoded = await new RewriteBudget(1, 1000).decode(async () => gz, "gzip", new AbortController().signal);
+    assert.equal(decoded.decoded.toString(), "hello");
+    await assert.rejects(
+      budget.decode(async () => gz, "gzip", new AbortController().signal),
+      (err) => err.info?.code === "proxy.busy",
+    );
+  });
 });
 
 describe("bridge script runtime behavior", () => {

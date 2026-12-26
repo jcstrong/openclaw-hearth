@@ -22,6 +22,12 @@ export const en = {
   "chat.createFailed": "Failed to create a new conversation",
   "chat.copiedFallback":
     "Prompt copied to clipboard, but failed to open a new conversation ({detail})",
+  "handoff.title": "Hearth wants to open a new conversation",
+  "handoff.from": "From: {name} ({host})",
+  "handoff.fromUnknown": "From: the embedded Hearth",
+  "handoff.note": "The prompt only fills the composer of a new conversation. Nothing is sent unless you send it.",
+  "handoff.confirm": "Open new conversation",
+  "handoff.dismiss": "Dismiss",
 
   "settings.title": "Hearth Connection Settings",
   "settings.currentUrl": "Current URL",
@@ -49,7 +55,7 @@ export const en = {
   "onboarding.connectUrlAria": "Hearth server URL",
   "onboarding.connectBtn": "Connect Hearth",
   "onboarding.connectHint":
-    'Tip: Hearth is served through OpenClaw Gateway\'s same-origin proxy. Clicking any "Copy prompt for Agent" button inside Hearth automatically opens a new OpenClaw chat with the prompt pre-filled.',
+    'Tip: Hearth is served through OpenClaw Gateway\'s same-origin proxy. Clicking a "Copy prompt for Agent" button inside Hearth makes OpenClaw ask you to open a new chat with the prompt pre-filled; nothing is opened until you confirm in OpenClaw.',
   "onboarding.installTitle": "2. Haven't installed formal Hearth yet?",
   "onboarding.installBadge": "Recommended: install via OpenClaw",
   "onboarding.installDesc":
@@ -106,6 +112,8 @@ export const en = {
   "error.proxy.ext_unreachable": "Could not reach the external site ({message})",
   "error.proxy.forbidden_origin": "Cross-origin write rejected",
   "error.proxy.too_large": "Upstream response too large to rewrite",
+  "error.proxy.busy": "Too many Hearth responses are being decoded right now; try again shortly",
+  "error.proxy.slow_upstream": "Hearth took too long to send this response",
   "error.proxy.apps_read_failed": "Failed to read /api/ui/apps",
   "error.proxy.rewrite_failed": "Failed to rewrite Hearth response ({message})",
   "error.proxy.hearth_unreachable": "Could not reach Hearth ({message})",

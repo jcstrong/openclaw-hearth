@@ -143,7 +143,7 @@ export default defineFeaturePlugin({
   contract,
   name: "Hearth",
   description:
-    "Embed your formal Hearth personal web-app home screen directly in OpenClaw with one-click prompt handoff to new chats.",
+    "Embed your formal Hearth personal web-app home screen directly in OpenClaw with prompt handoff to new chats that you confirm.",
   setup(api) {
     const sessions = new ProxySessionStore();
     const proxyHandler = createHearthProxyHandler(sessions);
