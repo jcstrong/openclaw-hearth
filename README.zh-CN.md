@@ -66,7 +66,7 @@ openclaw plugins install .
 
 ```bash
 npm pack --pack-destination /tmp
-openclaw plugins install npm-pack:/tmp/openclaw-hearth-0.1.3.tgz --force
+openclaw plugins install npm-pack:/tmp/openclaw-hearth-0.1.4.tgz --force
 openclaw plugins inspect hearth --runtime --json
 ```
 
@@ -85,7 +85,7 @@ clawhub package publish .
 - 主 Hearth 会话的写操作（`POST`、`PUT`、`PATCH`、`DELETE`）还必须携带仅注入主帧 `__bridge.js` 闭包的独立 128 位 `X-OpenClaw-Hearth-Write` 请求头（绝不出现在 URL、重定向、小组件/内置页或外部嵌入中），服务端以常量时间比对校验，并在转发至上游前剥离。
 - 主代理会话采用 6 小时空闲过期 + 24 小时绝对有效期；子令牌（小组件、内置页、外部嵌入）各自在 6 小时后绝对过期且不会保活父会话，随 `prune()` 自动清理，并在父会话结束时立即撤销。
 - 代理会话只能访问签发时对应的 Hearth origin：解析后的上游地址必须与该 origin 完全一致；所有代理路由都会在转发前拒绝形如网络路径引用的请求路径（`//host`、`/\host` 及其百分号编码形式）。
-- 转发给 Hearth 的请求头只有一份允许列表（内容协商、缓存校验、范围请求、`User-Agent`、`X-Hearth-Locale`）。Cookie、`Authorization`、网关凭据（`x-openclaw-*`）、转发元数据与 `Sec-Fetch-*` 都不会离开网关；上游的 `Set-Cookie` 也不会回传，网关 origin 因此不会积累来自 Hearth 的 Cookie。
+- 请求头与响应头均采用集中式白名单过滤。仅转发安全请求头（内容协商、缓存校验、范围请求、`User-Agent`、`X-Hearth-Locale`），Cookie、`Authorization`、网关凭据（`x-openclaw-*`）、转发元数据与 `Sec-Fetch-*` 均不会离开网关；主路由、只读子页面与外部嵌入三条代理路径仅回传渲染、缓存、下载与流式传输所需的安全响应头，天然阻断 `Clear-Site-Data`、`Set-Cookie`、`Strict-Transport-Security`、`Alt-Svc`、`WWW-Authenticate`、`NEL`、`Report-To`、`Reporting-Endpoints`、`Service-Worker-Allowed`、`Permissions-Policy`、`Document-Policy`、`Origin-Agent-Cluster`、`Cross-Origin-*`、`Refresh` 等所有影响网关 origin 浏览器状态的响应头。主路由上游 `Location` 重定向仅允许解析到当前会话 Hearth origin 的安全路径并改写，跨源、网络路径或非 `http(s)` 重定向一律拒绝（`502`）。
 - 经代理上传的客户端请求体上限为 16 MiB；探测与白名单 JSON 读取超出字节上限时会立即销毁上游响应流。
 - 每个上游请求都有空闲超时；SSE 事件流则改为按丢失的心跳次数来限定，沉默的上游不会让请求一直挂着。
 - 嵌入的 Hearth 运行在**不透明 origin 的沙箱**里（iframe 的 `sandbox` 属性不含 `allow-same-origin`，并且代理对每一种浏览器可能当作可执行文档解析的响应——HTML，也包括 SVG、XHTML 等——都下发 CSP `sandbox`）。因此上游内容绝不会以 Control UI 的 origin 运行：拿不到网关凭据或 Cookie，没有共享存储，也读不到 Control UI 文档。上游自己的 CSP 保留在沙箱之后，其中的 `'self'` 会被显式改写为 Control UI 的 origin，因为在 WebKit 下不透明 origin 的文档里 `connect-src` 的 `'self'` 并不匹配。

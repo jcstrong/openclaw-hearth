@@ -139,6 +139,99 @@ const FORWARDED_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "x-hearth-locale",
 ]);
 
+/**
+ * Response headers an upstream may send back through the proxy. An explicit allow-list
+ * rather than a strip-list: origin-affecting browser controls (`Clear-Site-Data`,
+ * `Set-Cookie`, `Strict-Transport-Security`, `Alt-Svc`, `WWW-Authenticate`, `NEL`,
+ * `Report-To`, `Reporting-Endpoints`, `Service-Worker-Allowed`, `Permissions-Policy`,
+ * `Document-Policy`, `Origin-Agent-Cluster`, `Cross-Origin-*`, `X-Frame-Options`,
+ * `Refresh`, etc.) are never forwarded to the Gateway origin through any proxy branch.
+ */
+const FORWARDED_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
+  "accept-ranges",
+  "age",
+  "allow",
+  "cache-control",
+  "content-disposition",
+  "content-encoding",
+  "content-language",
+  "content-length",
+  "content-range",
+  "content-type",
+  "date",
+  "etag",
+  "expires",
+  "last-modified",
+  "pragma",
+  "retry-after",
+  "vary",
+]);
+
+interface CopySafeHeadersOptions {
+  dropLengthAndEncoding: boolean;
+  opaqueOrigin?: boolean;
+  csp?: string | null;
+  /** Only for Hearth-origin routes (main / readonly subpage), never external embeds. */
+  allowHearthKeyState?: boolean;
+  /** Optional safe CORS origin echo for non-opaque same-host requests on the main route. */
+  sameHostOriginEcho?: {
+    incomingOrigin: string;
+    upstreamOrigin: string;
+    hostHeader: string | string[] | undefined;
+  };
+}
+
+/**
+ * Copies only allow-listed upstream response headers onto `res` and enforces consistent
+ * security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+ * optional `Content-Security-Policy`) across all proxy routes.
+ */
+function copySafeUpstreamHeaders(
+  upstreamHeaders: IncomingMessage["headers"],
+  res: ServerResponse,
+  opts: CopySafeHeadersOptions,
+): void {
+  let hasHearthKeyState = false;
+  for (const [k, v] of Object.entries(upstreamHeaders)) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (opts.allowHearthKeyState && lower === "x-hearth-key-state") {
+      res.setHeader("X-Hearth-Key-State", v);
+      hasHearthKeyState = true;
+      continue;
+    }
+    if (
+      opts.sameHostOriginEcho &&
+      !opts.opaqueOrigin &&
+      lower === "access-control-allow-origin" &&
+      typeof v === "string" &&
+      opts.sameHostOriginEcho.incomingOrigin &&
+      v === opts.sameHostOriginEcho.upstreamOrigin &&
+      isSameHostOrigin(opts.sameHostOriginEcho.incomingOrigin, opts.sameHostOriginEcho.hostHeader)
+    ) {
+      res.setHeader("Access-Control-Allow-Origin", opts.sameHostOriginEcho.incomingOrigin);
+      continue;
+    }
+    if (!FORWARDED_RESPONSE_HEADERS.has(lower)) continue;
+    if (opts.dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
+      continue;
+    }
+    if (opts.opaqueOrigin && lower === "vary") {
+      res.setHeader("Vary", withVary(v, "Origin"));
+      continue;
+    }
+    res.setHeader(k, v);
+  }
+  if (hasHearthKeyState) {
+    res.setHeader("Access-Control-Expose-Headers", "X-Hearth-Key-State");
+  }
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  if (opts.csp) {
+    res.setHeader("Content-Security-Policy", opts.csp);
+  }
+}
+
 /** What the Control UI reported about itself when the session was minted. */
 export interface ClientContext {
   /** http(s) origin the Control UI is served from ("" when it did not say). */
@@ -973,33 +1066,17 @@ async function handleExternalEmbedProxy(
           const isCss = contentType.includes("text/css");
           const shouldRewrite = req.method !== "HEAD" && (isHtml || isCss);
 
+          const opaqueOrigin =
+            typeof req.headers.origin === "string" && req.headers.origin.trim() === "null";
           const copyExtHeaders = (dropLengthAndEncoding: boolean) => {
-            for (const [k, v] of Object.entries(upstreamRes.headers)) {
-              if (v === undefined) continue;
-              const lower = k.toLowerCase();
-              if (
-                HOP_BY_HOP_HEADERS.has(lower) ||
-                lower === "set-cookie" ||
-                lower === "x-frame-options" ||
-                lower === "content-security-policy" ||
-                lower === "content-security-policy-report-only" ||
-                lower.startsWith("access-control-")
-              ) {
-                continue;
-              }
-              if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
-                continue;
-              }
-              res.setHeader(k, v);
-            }
             // Nothing from another origin may run as a document with the gateway's origin,
             // whether it is the embedded page or a scriptable document (an SVG, say) opened
             // on its own.
-            res.setHeader("X-Content-Type-Options", "nosniff");
-            if (isScriptableDocumentType(contentType)) {
-              res.setHeader("Content-Security-Policy", EXT_SANDBOX_CSP);
-              res.setHeader("Referrer-Policy", "no-referrer");
-            }
+            copySafeUpstreamHeaders(upstreamRes.headers, res, {
+              dropLengthAndEncoding,
+              opaqueOrigin,
+              csp: isScriptableDocumentType(contentType) ? EXT_SANDBOX_CSP : null,
+            });
           };
 
           if (shouldRewrite) {
@@ -1283,37 +1360,12 @@ async function handleReadonlySubpageProxy(
           : null;
 
         const copyHeaders = (dropLengthAndEncoding: boolean) => {
-          for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v === undefined) continue;
-            const lower = k.toLowerCase();
-            if (
-              HOP_BY_HOP_HEADERS.has(lower) ||
-              lower === "set-cookie" ||
-              lower === "x-frame-options" ||
-              lower === "cross-origin-resource-policy" ||
-              lower === "cross-origin-embedder-policy" ||
-              lower === "location"
-            ) {
-              continue;
-            }
-            if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
-              continue;
-            }
-            if (lower.startsWith("access-control-")) continue;
-            if (opaqueOrigin && lower === "vary") {
-              res.setHeader("Vary", withVary(v, "Origin"));
-              continue;
-            }
-            if (embedCsp !== null && lower === "content-security-policy") continue;
-            res.setHeader(k, v);
-          }
-          res.setHeader("X-Content-Type-Options", "nosniff");
-          if (embedCsp !== null) {
-            res.setHeader("Content-Security-Policy", embedCsp);
-          }
-          if (contentType.includes("text/html")) {
-            res.setHeader("Referrer-Policy", "no-referrer");
-          }
+          copySafeUpstreamHeaders(upstreamRes.headers, res, {
+            dropLengthAndEncoding,
+            opaqueOrigin,
+            csp: embedCsp,
+            allowHearthKeyState: true,
+          });
         };
 
         if (needsRewrite) {
@@ -2044,6 +2096,38 @@ export function createHearthProxyHandler(
         (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502;
           const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
+          const loc = upstreamRes.headers.location;
+          if (
+            typeof loc === "string" &&
+            (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+          ) {
+            if (!isAmbiguousProxyPath(loc)) {
+              try {
+                const nextUrl = new URL(loc, upstreamUrl);
+                if (
+                  (nextUrl.protocol === "http:" || nextUrl.protocol === "https:") &&
+                  nextUrl.origin === sess.targetOrigin &&
+                  !isAmbiguousProxyPath(nextUrl.pathname)
+                ) {
+                  upstreamRes.resume();
+                  res.statusCode = status;
+                  res.setHeader("Location", `${sessionBase}${nextUrl.pathname}${nextUrl.search}`);
+                  res.setHeader("Cache-Control", "no-store");
+                  res.setHeader("Referrer-Policy", "no-referrer");
+                  res.setHeader("X-Content-Type-Options", "nosniff");
+                  res.end();
+                  done();
+                  return;
+                }
+              } catch {
+                // Fall through to redirect_blocked
+              }
+            }
+            upstreamRes.resume();
+            respondProxyError(res, 502, "redirect_blocked", {}, locale);
+            done();
+            return;
+          }
           const isSse = contentType.includes("text/event-stream");
           const needsHtmlRewrite =
             req.method !== "HEAD" &&
@@ -2064,57 +2148,17 @@ export function createHearthProxyHandler(
             : null;
 
           const copyHeaders = (dropLengthAndEncoding: boolean) => {
-            for (const [k, v] of Object.entries(upstreamRes.headers)) {
-              if (v === undefined) continue;
-              const lower = k.toLowerCase();
-              if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-              // The proxy is the client's only origin: upstream cookies would otherwise be
-              // set for the OpenClaw gateway and sent back to it on every later request.
-              if (lower === "set-cookie") continue;
-              if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
-                continue;
-              }
-              // How the response may be framed, embedded and read cross-origin is decided
-              // here, for the frame the proxy serves it into — not by the upstream.
-              if (
-                lower === "x-frame-options" ||
-                lower === "cross-origin-resource-policy" ||
-                lower === "cross-origin-embedder-policy"
-              ) {
-                continue;
-              }
-              if (opaqueOrigin && lower.startsWith("access-control-")) continue;
-              if (opaqueOrigin && lower === "vary") {
-                res.setHeader("Vary", withVary(v, "Origin"));
-                continue;
-              }
-              if (embedCsp !== null && lower === "content-security-policy") continue;
-              if (lower === "location" && typeof v === "string") {
-                // `/\host` is a network-path reference to browsers too: a backslash is a
-                // slash to them. Both are left alone rather than mistaken for a root path.
-                const networkPath = v.startsWith("//") || v.startsWith("/\\");
-                if (v.startsWith("/") && !networkPath && !v.startsWith(`${sessionBase}/`)) {
-                  res.setHeader("Location", `${sessionBase}${v}`);
-                  continue;
-                }
-              }
-              if (lower === "access-control-allow-origin" && typeof v === "string") {
-                if (incomingOrigin && v === upstreamUrl.origin) {
-                  if (isSameHostOrigin(incomingOrigin, req.headers.host)) {
-                    res.setHeader("Access-Control-Allow-Origin", incomingOrigin);
-                  }
-                  continue;
-                }
-              }
-              res.setHeader(k, v);
-            }
-            res.setHeader("X-Content-Type-Options", "nosniff");
-            if (embedCsp !== null) {
-              res.setHeader("Content-Security-Policy", embedCsp);
-            }
-            if (contentType.includes("text/html")) {
-              res.setHeader("Referrer-Policy", "no-referrer");
-            }
+            copySafeUpstreamHeaders(upstreamRes.headers, res, {
+              dropLengthAndEncoding,
+              opaqueOrigin,
+              csp: embedCsp,
+              allowHearthKeyState: true,
+              sameHostOriginEcho: {
+                incomingOrigin,
+                upstreamOrigin: upstreamUrl.origin,
+                hostHeader: req.headers.host,
+              },
+            });
           };
 
           if (shouldSniffApps && status === 200 && contentType.includes("application/json")) {

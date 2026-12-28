@@ -727,15 +727,18 @@ describe("reverse proxy end-to-end", () => {
       const rootRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/root`, { timeoutMs: 5000 });
       assert.equal(rootRes.status, 302);
       assert.equal(rootRes.headers.location, `${base}/apps/system/`);
-      // Network-path redirects (`/\host` reads as one to a browser) are never mistaken for
-      // root paths, so they cannot be turned into a session path by the rewrite.
+      // Network-path redirects (`/\host` and `//host`) are refused outright so the main proxy
+      // can never be abused as an open redirect.
       const backslashRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/backslash`, {
         timeoutMs: 5000,
       });
-      assert.equal(backslashRes.status, 302);
-      assert.equal(backslashRes.headers.location, "/\\evil.example/");
+      assert.equal(backslashRes.status, 502);
+      assert.equal(backslashRes.headers.location, undefined);
+      assert.equal(JSON.parse(backslashRes.body).error.code, "redirect_blocked");
       const doubleRes = await httpRequest(`${proxyOrigin}${proxyUrl}api/redirect/double`, { timeoutMs: 5000 });
-      assert.equal(doubleRes.headers.location, "//evil.example/");
+      assert.equal(doubleRes.status, 502);
+      assert.equal(doubleRes.headers.location, undefined);
+      assert.equal(JSON.parse(doubleRes.body).error.code, "redirect_blocked");
     });
 
     it("bounds a silent upstream and measures event streams by missed heartbeats", async () => {
@@ -2849,6 +2852,226 @@ describe("i18n: locale negotiation, catalogs and error rendering", () => {
       "curl -fsSL https://gethearth.pages.dev/install.sh | sh",
     ]) {
       assert.ok(!skillMd.includes(forbidden), `SKILL.md must not include: ${forbidden}`);
+    }
+  });
+});
+
+describe("centralized response header allowlist and main-route redirect hardening", () => {
+  it("strips origin-affecting headers (Clear-Site-Data, HSTS, Alt-Svc, etc.) across all proxy branches and enforces safe main redirects", async () => {
+    const hostileHeaders = {
+      "ClEaR-SiTe-DaTa": '"*"',
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      "Alt-Svc": 'h3=":443"; ma=86400',
+      "WWW-Authenticate": 'Basic realm="Gateway"',
+      NEL: '{"report_to":"evil"}',
+      "Report-To": '{"group":"evil"}',
+      "Reporting-Endpoints": 'evil="https://evil.example/r"',
+      "Service-Worker-Allowed": "/",
+      "Permissions-Policy": "camera=*",
+      "Document-Policy": "force-load-at-top",
+      "Origin-Agent-Cluster": "?0",
+      Refresh: "0; url=https://evil.example/",
+      "Set-Cookie": "gw=pwned; Path=/",
+      "X-Evil-Custom": "leak",
+      "Cache-Control": "max-age=60",
+      ETag: '"v1"',
+    };
+
+    const externalSite = http.createServer((req, res) => {
+      if (req.url === "/") {
+        res.writeHead(200, {
+          ...hostileHeaders,
+          "X-Hearth-Key-State": "forged",
+          "Content-Type": "text/html; charset=utf-8",
+        });
+        res.end("<!doctype html><html><head></head><body>ext-html</body></html>");
+        return;
+      }
+      if (req.url === "/data.bin") {
+        res.writeHead(200, {
+          ...hostileHeaders,
+          "X-Hearth-Key-State": "forged",
+          "Content-Type": "application/octet-stream",
+          "Content-Encoding": "gzip",
+          "Content-Disposition": 'attachment; filename="data.bin"',
+        });
+        res.end(zlib.gzipSync(Buffer.from("binary-stream")));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const externalOrigin = await listenServer(externalSite);
+    const encodedExt = Buffer.from(externalOrigin, "utf8").toString("base64url");
+
+    let hearthOrigin = "";
+    const fakeHearth = http.createServer((req, res) => {
+      if (req.url === "/api/ui/apps") {
+        res.writeHead(200, { ...hostileHeaders, "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            { id: "ext", url: `${externalOrigin}/`, widgets: [{ source: "embed", embed: { url: `${externalOrigin}/` } }] },
+          ]),
+        );
+        return;
+      }
+      if (req.url === "/") {
+        res.writeHead(200, { ...hostileHeaders, "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><html><head></head><body>main-html</body></html>");
+        return;
+      }
+      if (req.url === "/api/stream.json") {
+        res.writeHead(200, {
+          ...hostileHeaders,
+          "X-Hearth-Key-State": "set",
+          "Content-Type": "application/json",
+          "Content-Encoding": "gzip",
+        });
+        res.end(zlib.gzipSync(Buffer.from('{"ok":true}')));
+        return;
+      }
+      if (req.url === "/w/demo/card.html") {
+        res.writeHead(200, { ...hostileHeaders, "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><html><body>widget-html</body></html>");
+        return;
+      }
+      if (req.url === "/api/apps/demo/integrations/main/proxy/status") {
+        res.writeHead(200, {
+          ...hostileHeaders,
+          "X-Hearth-Key-State": "set",
+          "Content-Type": "application/json",
+        });
+        res.end('{"healthy":true}');
+        return;
+      }
+      if (req.url === "/redir/same-abs") {
+        res.writeHead(302, { ...hostileHeaders, Location: `${hearthOrigin}/settings?tab=1` });
+        res.end();
+        return;
+      }
+      if (req.url === "/redir/cross") {
+        res.writeHead(302, { ...hostileHeaders, Location: "https://evil.example/phish" });
+        res.end();
+        return;
+      }
+      if (req.url === "/redir/js") {
+        res.writeHead(302, { ...hostileHeaders, Location: "javascript:alert(1)" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    hearthOrigin = await listenServer(fakeHearth);
+
+    const sessions = new ProxySessionStore();
+    const handler = createHearthProxyHandler(sessions, { upstreamTimeoutMs: 2000 });
+    const proxyServer = http.createServer((req, res) => {
+      void handler(req, res).then((handled) => {
+        if (!handled) {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+    });
+    const proxyOrigin = await listenServer(proxyServer);
+
+    const assertNoHostileHeaders = (res, label) => {
+      for (const h of [
+        "clear-site-data",
+        "strict-transport-security",
+        "alt-svc",
+        "www-authenticate",
+        "nel",
+        "report-to",
+        "reporting-endpoints",
+        "service-worker-allowed",
+        "permissions-policy",
+        "document-policy",
+        "origin-agent-cluster",
+        "refresh",
+        "set-cookie",
+        "x-evil-custom",
+      ]) {
+        assert.equal(res.headers[h], undefined, `${label} must strip ${h}`);
+      }
+      assert.equal(res.headers["x-content-type-options"], "nosniff", `${label} nosniff`);
+      assert.equal(res.headers["referrer-policy"], "no-referrer", `${label} referrer-policy`);
+    };
+
+    try {
+      const { proxyUrl } = sessions.mint(hearthOrigin);
+      const base = proxyUrl.replace(/\/$/, "");
+
+      // 1. Main route: rewritten HTML & streamed passthrough (compressed)
+      const appsRes = await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
+      assert.equal(appsRes.status, 200);
+      assertNoHostileHeaders(appsRes, "main-apps");
+
+      const mainHtml = await httpRequest(`${proxyOrigin}${base}/`);
+      assert.equal(mainHtml.status, 200);
+      assertNoHostileHeaders(mainHtml, "main-html");
+      assert.equal(mainHtml.headers["cache-control"], "max-age=60");
+      assert.equal(mainHtml.headers["etag"], '"v1"');
+      assert.equal(mainHtml.headers["content-encoding"], undefined, "rewritten main HTML strips content-encoding");
+
+      const mainStream = await httpRequest(`${proxyOrigin}${base}/api/stream.json`);
+      assert.equal(mainStream.status, 200);
+      assertNoHostileHeaders(mainStream, "main-stream");
+      assert.equal(mainStream.headers["content-encoding"], "gzip", "passthrough stream preserves content-encoding");
+      assert.equal(mainStream.headers["x-hearth-key-state"], "set");
+      assert.equal(mainStream.headers["access-control-expose-headers"], "X-Hearth-Key-State");
+
+      // 2. Readonly subpage route: rewritten widget HTML & streamed integration proxy
+      const wEntry = await httpRequest(`${proxyOrigin}${base}/w/demo/card.html`);
+      assert.equal(wEntry.status, 302);
+      const wLoc = String(wEntry.headers.location);
+      const wBase = wLoc.replace(/\/w\/demo\/card\.html$/, "");
+      const wHtml = await httpRequest(`${proxyOrigin}${wLoc}`);
+      assert.equal(wHtml.status, 200);
+      assertNoHostileHeaders(wHtml, "widget-html");
+
+      const wProxy = await httpRequest(`${proxyOrigin}${wBase}/api/apps/demo/integrations/main/proxy/status`, {
+        headers: { Origin: "null" },
+      });
+      assert.equal(wProxy.status, 200);
+      assertNoHostileHeaders(wProxy, "widget-stream");
+      assert.equal(wProxy.headers["x-hearth-key-state"], "set");
+      assert.equal(wProxy.headers["access-control-expose-headers"], "X-Hearth-Key-State");
+
+      // 3. External embed route: rewritten HTML & streamed binary passthrough
+      const extEntry = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`);
+      assert.equal(extEntry.status, 302);
+      const extBase = String(extEntry.headers.location).replace(/\/$/, "");
+
+      const extHtml = await httpRequest(`${proxyOrigin}${extBase}/`);
+      assert.equal(extHtml.status, 200);
+      assertNoHostileHeaders(extHtml, "ext-html");
+      assert.equal(extHtml.headers["x-hearth-key-state"], undefined, "external embed never gets Hearth key state");
+
+      const extStream = await httpRequest(`${proxyOrigin}${extBase}/data.bin`);
+      assert.equal(extStream.status, 200);
+      assertNoHostileHeaders(extStream, "ext-stream");
+      assert.equal(extStream.headers["content-encoding"], "gzip", "external passthrough preserves content-encoding");
+      assert.equal(extStream.headers["content-disposition"], 'attachment; filename="data.bin"');
+      assert.equal(extStream.headers["x-hearth-key-state"], undefined);
+
+      // 4. Main route redirects: same-origin absolute rewritten, cross-origin & non-http(s) blocked
+      const sameAbs = await httpRequest(`${proxyOrigin}${base}/redir/same-abs`);
+      assert.equal(sameAbs.status, 302);
+      assert.equal(sameAbs.headers.location, `${base}/settings?tab=1`);
+      assertNoHostileHeaders(sameAbs, "main-same-origin-redirect");
+
+      for (const path of ["/redir/cross", "/redir/js"]) {
+        const blocked = await httpRequest(`${proxyOrigin}${base}${path}`);
+        assert.equal(blocked.status, 502, path);
+        assert.equal(blocked.headers.location, undefined, path);
+        assert.equal(JSON.parse(blocked.body).error.code, "redirect_blocked", path);
+      }
+    } finally {
+      await closeServer(proxyServer);
+      await closeServer(fakeHearth);
+      await closeServer(externalSite);
     }
   });
 });
