@@ -87,6 +87,7 @@ clawhub package publish .
 - 帧与 Control UI 之间只通过 `postMessage` 通信：Control UI 把主题与调色板发给它所嵌入的那个帧，并且只接受来自该帧、来自不透明 origin（`null`）的消息；帧只接受来自网关自身 origin 的嵌入者发来的主题消息。来自帧的请求以 `Access-Control-Allow-Origin: null` 响应，且绝不带凭据；为其写操作授权的是路径中的会话 id。
 - 来自嵌入 Hearth 的提示词绝不会自行创建会话。帧是不可信的上游内容，它的消息只是一份**提案**：Control UI 显示提案来自哪个 Hearth 以及提示词全文，只有在 Control UI 里由用户确认后，才新建会话——提示词只是一份草稿，绝不会自动发送。同一时间只保留一份待确认的提案，反复请求会被限速，而且只有可识别的 Hearth Agent 提示词才能被提出。（帧内另有一道「仅用户点击时才转发」的检查，那是纵深防御，不是同意本身。）
 - 代理解码与改写的内容是有界的。上游响应体在事件循环之外以流方式解码，无论压缩后多小，解压输出超过固定大小即被截断；同时解码的数量受限，每个这样的响应都有处理时限——被攻破的上游无法用压缩炸弹耗尽网关。
+- Hearth 嵌入的其他 origin 的页面绝不会持有 Hearth 会话。嵌入的 Hearth 给这类帧的地址只是一个入口：代理先核对该 origin 是否属于 Hearth 所嵌入的应用，再签发一个只绑定这一个 origin 的令牌，并把帧重定向到令牌自己的地址。此后该页面的 URL、资源与注入其中的桥接脚本只携带令牌。令牌只读、只在外部嵌入路由上有效（对 Hearth 路由与 Hearth 桥接脚本一律无效）、六小时后过期，并随会话结束或应用被移除而撤销。由 Hearth 自己提供的页面——其内置页面、其上的组件与托管应用——属于 Hearth 会话的一部分，与在 Hearth 中时一致。
 - 代理响应设置 `Referrer-Policy: no-referrer` 与 `X-Content-Type-Options: nosniff`，打开外部地址时使用 `noopener,noreferrer`。
 - 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
 

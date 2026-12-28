@@ -29,8 +29,20 @@ export const PROXY_ROUTE_PREFIX = "/_openclaw_hearth";
 
 const SESSION_PATH_RE = /^\/_openclaw_hearth\/s\/([a-f0-9]{32})(\/.*)?$/;
 const EXT_PATH_RE = /^\/__ext\/(?:(dark|light|auto)\/)?([A-Za-z0-9_-]{4,256})(\/.*)?$/;
+/** Where an external embed lives once it holds its own token: no Hearth session in the URL. */
+const EXT_ROUTE_PREFIX = `${PROXY_ROUTE_PREFIX}/x`;
+const EXT_TOKEN_PATH_RE = /^\/_openclaw_hearth\/x\/([a-f0-9]{32})(?:\/(dark|light|auto))?(\/.*)?$/;
+/**
+ * Whether a request is for an external embed — the token route, or the session path that issues
+ * one. Their capability is read-only, so a preflight for them offers nothing else.
+ */
+function isExternalEmbedRoute(pathname: string): boolean {
+  return EXT_TOKEN_PATH_RE.test(pathname) || /^\/_openclaw_hearth\/s\/[a-f0-9]{32}\/__ext(?:\/|$)/.test(pathname);
+}
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWLIST_REFRESH_COOLDOWN_MS = 3000;
+/** Absolute lifetime of an external-embed token, however active the page using it is. */
+const EXTERNAL_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SESSIONS = 32;
 const MAX_REWRITE_BYTES = 8 * 1024 * 1024;
 /** Decoded (content-encoding removed) body the proxy holds for one response. */
@@ -307,9 +319,26 @@ export function isScriptableDocumentType(contentType: string | undefined): boole
   );
 }
 
+/**
+ * An external embed's own capability. A page from another origin that Hearth embeds is never
+ * given the Hearth session: it gets a token that is bound to one origin, read-only, expires on
+ * its own, and lives and dies with the session it was issued under.
+ */
+interface ExternalEmbedToken {
+  sid: string;
+  origin: string;
+  createdAt: number;
+}
+
 export class ProxySessionStore {
   private readonly sessions = new Map<string, ProxySession>();
+  private readonly externalTokens = new Map<string, ExternalEmbedToken>();
   private readonly activeStreams = new Set<() => void>();
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
 
   trackStream(close: () => void): () => void {
     this.activeStreams.add(close);
@@ -326,7 +355,7 @@ export class ProxySessionStore {
   ): { sid: string; proxyUrl: string } {
     this.prune();
     const sid = crypto.randomBytes(16).toString("hex");
-    const now = Date.now();
+    const now = this.now();
     this.sessions.set(sid, {
       sid,
       targetUrl,
@@ -348,7 +377,7 @@ export class ProxySessionStore {
         }
       }
       if (oldestKey) {
-        this.sessions.delete(oldestKey);
+        this.deleteSession(oldestKey);
       }
     }
     return {
@@ -361,7 +390,13 @@ export class ProxySessionStore {
     const sess = this.sessions.get(sid);
     if (!sess) return;
     sess.allowedExternalOrigins = new Set(origins);
-    sess.lastAllowlistRefreshAt = Date.now();
+    sess.lastAllowlistRefreshAt = this.now();
+    // An origin Hearth no longer embeds loses its tokens with its place on the board.
+    for (const [token, cap] of this.externalTokens) {
+      if (cap.sid === sid && !sess.allowedExternalOrigins.has(cap.origin)) {
+        this.externalTokens.delete(token);
+      }
+    }
   }
 
   isExternalOriginAllowed(sid: string, origin: string): boolean {
@@ -373,23 +408,57 @@ export class ProxySessionStore {
   canRefreshAllowlist(sid: string): boolean {
     const sess = this.sessions.get(sid);
     if (!sess) return false;
-    return Date.now() - sess.lastAllowlistRefreshAt >= ALLOWLIST_REFRESH_COOLDOWN_MS;
+    return this.now() - sess.lastAllowlistRefreshAt >= ALLOWLIST_REFRESH_COOLDOWN_MS;
   }
 
   get(sid: string): ProxySession | null {
     const sess = this.sessions.get(sid);
     if (!sess) return null;
-    const now = Date.now();
+    const now = this.now();
     if (now - sess.lastUsedAt > SESSION_TTL_MS) {
-      this.sessions.delete(sid);
+      this.deleteSession(sid);
       return null;
     }
     sess.lastUsedAt = now;
     return sess;
   }
 
+  /**
+   * The external-embed capability for `origin` under a live session: the token already issued
+   * for that origin while it is fresh, else a new one. Null when the session is gone.
+   */
+  externalToken(sid: string, origin: string): string | null {
+    if (!this.sessions.has(sid)) return null;
+    for (const [token, cap] of this.externalTokens) {
+      if (cap.sid === sid && cap.origin === origin) {
+        if (this.now() - cap.createdAt < EXTERNAL_TOKEN_TTL_MS) return token;
+        this.externalTokens.delete(token);
+      }
+    }
+    const token = crypto.randomBytes(16).toString("hex");
+    this.externalTokens.set(token, { sid, origin, createdAt: this.now() });
+    return token;
+  }
+
+  /** The live session and the one origin an external-embed token opens; null when it is none. */
+  resolveExternalToken(token: string): { sess: ProxySession; origin: string } | null {
+    const cap = this.externalTokens.get(token);
+    if (!cap) return null;
+    if (this.now() - cap.createdAt >= EXTERNAL_TOKEN_TTL_MS) {
+      this.externalTokens.delete(token);
+      return null;
+    }
+    const sess = this.get(cap.sid);
+    if (!sess) {
+      this.deleteExternalTokens(cap.sid);
+      return null;
+    }
+    return { sess, origin: cap.origin };
+  }
+
   clear(): void {
     this.sessions.clear();
+    this.externalTokens.clear();
     for (const close of [...this.activeStreams]) {
       try {
         close();
@@ -400,11 +469,22 @@ export class ProxySessionStore {
     this.activeStreams.clear();
   }
 
+  private deleteExternalTokens(sid: string): void {
+    for (const [token, cap] of this.externalTokens) {
+      if (cap.sid === sid) this.externalTokens.delete(token);
+    }
+  }
+
+  private deleteSession(sid: string): void {
+    this.sessions.delete(sid);
+    this.deleteExternalTokens(sid);
+  }
+
   private prune(): void {
-    const now = Date.now();
+    const now = this.now();
     for (const [key, sess] of this.sessions) {
       if (now - sess.lastUsedAt > SESSION_TTL_MS) {
-        this.sessions.delete(key);
+        this.deleteSession(key);
       }
     }
   }
@@ -563,14 +643,21 @@ function renderExternalBridgeScript(extBase: string, scheme: ExternalColorScheme
 `;
 }
 
-async function handleExternalEmbedProxy(
+/**
+ * Issues an external embed its own capability and sends the frame there.
+ *
+ * The embedded Hearth names a third-party page as `…/s/<sid>/__ext/<origin>/…`, which carries
+ * the Hearth session — and a page from another origin must never hold that, since the session
+ * reads and writes Hearth. So this address is only an entry: the origin is checked against the
+ * apps Hearth embeds, a token bound to (session, origin) is issued, and the frame is redirected
+ * to the token's own address, which names no session. From there on everything the page sees —
+ * its URL, its resources, the bridge script — carries the token alone.
+ */
+async function beginExternalEmbed(
   req: IncomingMessage,
   res: ServerResponse,
   sessions: ProxySessionStore,
   sess: ProxySession,
-  upstreamTimeoutMs: number,
-  budget: RewriteBudget,
-  sessionBase: string,
   scheme: ExternalColorScheme,
   encodedOrigin: string,
   extRestPath: string,
@@ -600,11 +687,53 @@ async function handleExternalEmbedProxy(
     respondProxyError(res, 403, "origin_not_allowlisted", {}, locale);
     return;
   }
+  const token = sessions.externalToken(sess.sid, extOrigin);
+  if (!token) {
+    respondProxyError(res, 401, "session_expired", {}, locale);
+    return;
+  }
 
-  const extBase =
-    scheme === "dark" || scheme === "light"
-      ? `${sessionBase}/__ext/${scheme}/${encodedOrigin}`
-      : `${sessionBase}/__ext/${encodedOrigin}`;
+  const schemeSegment = scheme === "dark" || scheme === "light" ? `/${scheme}` : "";
+  res.statusCode = 302;
+  res.setHeader("Location", `${EXT_ROUTE_PREFIX}/${token}${schemeSegment}${extRestPath}${search}`);
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.end();
+}
+
+/**
+ * Serves an external embed that holds its own token: `extBase` is the token's address (no
+ * session in it), `extOrigin` the one origin the token opens, and everything the page is given
+ * is rewritten to `extBase`.
+ */
+async function handleExternalEmbedProxy(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessions: ProxySessionStore,
+  sess: ProxySession,
+  upstreamTimeoutMs: number,
+  budget: RewriteBudget,
+  extBase: string,
+  scheme: ExternalColorScheme,
+  extOrigin: string,
+  extRestPath: string,
+  search: string,
+): Promise<void> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    res.setHeader("Allow", "GET, HEAD");
+    res.end();
+    return;
+  }
+
+  const locale = requestLocale(req, sess);
+  // The token was issued for an origin Hearth embeds at that time; a page Hearth has since
+  // dropped loses its tokens (see `updateAllowedExternalOrigins`), and is refused here too.
+  if (!sessions.isExternalOriginAllowed(sess.sid, extOrigin)) {
+    respondProxyError(res, 403, "origin_not_allowlisted", {}, locale);
+    return;
+  }
+
   if (extRestPath === "/__ext_bridge.js") {
     const script = Buffer.from(renderExternalBridgeScript(extBase, scheme), "utf8");
     res.statusCode = 200;
@@ -618,8 +747,8 @@ async function handleExternalEmbedProxy(
   }
 
   // Every upstream request of this embed — the first one and each redirect hop — must be
-  // http(s) (`http.request` throws on any other scheme) and must address the decoded
-  // origin's host, that host with or without a leading `www.`, or an allowlisted origin.
+  // http(s) (`http.request` throws on any other scheme) and must address the token's
+  // origin, that host with or without a leading `www.`, or another allowlisted origin.
   const extHost = new URL(extOrigin).host;
   const isExtTargetAllowed = (url: URL): boolean =>
     (url.protocol === "http:" || url.protocol === "https:") &&
@@ -1161,16 +1290,49 @@ export function createHearthProxyHandler(
       res.setHeader("Vary", "Origin");
       // The frame's preflights are answered here, for exactly the headers the proxy
       // forwards, instead of being relayed to Hearth (which answers CORS for a few routes
-      // only).
+      // only). `Origin: null` names no frame in particular, so what is offered is no more than
+      // the capability in the path allows: the Hearth session reads and writes, an external
+      // embed's token only reads.
       if (req.method === "OPTIONS") {
         req.resume();
         res.statusCode = 204;
-        res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+        res.setHeader(
+          "Access-Control-Allow-Methods",
+          isExternalEmbedRoute(parsed.pathname) ? "GET, HEAD" : "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+        );
         res.setHeader("Access-Control-Allow-Headers", PREFLIGHT_ALLOWED_HEADERS.join(", "));
         res.setHeader("Access-Control-Max-Age", "86400");
         res.end();
         return true;
       }
+    }
+
+    // An external embed holding its own token. The token is the whole authority here: it is
+    // valid on this route alone, for the one origin it was issued for, and names no session.
+    const extTokenMatch = EXT_TOKEN_PATH_RE.exec(parsed.pathname);
+    if (extTokenMatch) {
+      const resolved = sessions.resolveExternalToken(extTokenMatch[1]);
+      if (!resolved) {
+        respondProxyError(res, 401, "session_expired", {}, requestLocale(req));
+        return true;
+      }
+      const token = extTokenMatch[1];
+      const scheme = (extTokenMatch[2] as ExternalColorScheme | undefined) ?? "auto";
+      const schemeSegment = extTokenMatch[2] ? `/${extTokenMatch[2]}` : "";
+      await handleExternalEmbedProxy(
+        req,
+        res,
+        sessions,
+        resolved.sess,
+        upstreamTimeoutMs,
+        budget,
+        `${EXT_ROUTE_PREFIX}/${token}${schemeSegment}`,
+        scheme,
+        resolved.origin,
+        extTokenMatch[3] || "/",
+        parsed.search,
+      );
+      return true;
     }
 
     const match = SESSION_PATH_RE.exec(parsed.pathname);
@@ -1231,14 +1393,11 @@ export function createHearthProxyHandler(
     const extMatch = EXT_PATH_RE.exec(restPath);
     if (extMatch) {
       const scheme = (extMatch[1] as ExternalColorScheme | undefined) ?? "auto";
-      await handleExternalEmbedProxy(
+      await beginExternalEmbed(
         req,
         res,
         sessions,
         sess,
-        upstreamTimeoutMs,
-        budget,
-        sessionBase,
         scheme,
         extMatch[2],
         extMatch[3] || "/",

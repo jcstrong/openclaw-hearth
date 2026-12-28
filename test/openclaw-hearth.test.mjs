@@ -1742,8 +1742,11 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
     assert.ok(lightHtml.includes(`@media (max-width:-1px){:root{--bg:#000}}`));
   });
 
-  it("auto-syncs allowlist from /api/ui/apps, sandboxes external HTML, and blocks non-allowlisted origins", async () => {
+  /** A Hearth embedding pages from one external site, the site itself, and the plugin's proxy in front. */
+  async function startEmbedEnvironment({ sessions = new ProxySessionStore() } = {}) {
+    const extHits = [];
     const externalSite = http.createServer((req, res) => {
+      extHits.push({ url: req.url, method: req.method });
       if (req.url === "/") {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -1772,12 +1775,22 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         res.end("{}");
         return;
       }
+      const redirect = { "/r/self": "/", "/r/scheme": "ftp://127.0.0.1/x", "/r/other": "http://evil.example/" }[req.url];
+      if (redirect) {
+        res.writeHead(302, { Location: redirect });
+        res.end();
+        return;
+      }
+      if (req.url === "/r/port") {
+        res.writeHead(302, { Location: externalOrigin.replace(/:\d+$/, ":9") });
+        res.end();
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
     const externalOrigin = await listenServer(externalSite);
     const encodedExt = Buffer.from(externalOrigin, "utf8").toString("base64url");
-
     let currentApps = [
       {
         id: "ext-app",
@@ -1786,7 +1799,6 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         widgets: [{ source: "embed", embed: { url: `${externalOrigin}/` } }],
       },
     ];
-
     const fakeHearth = http.createServer((req, res) => {
       if (req.url === "/api/ui/apps") {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -1797,132 +1809,6 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       res.end();
     });
     const hearthUrl = await listenServer(fakeHearth);
-
-    const sessions = new ProxySessionStore();
-    const handler = createHearthProxyHandler(sessions);
-    const proxyServer = http.createServer((req, res) => {
-      void handler(req, res).then((handled) => {
-        if (!handled) {
-          res.writeHead(404);
-          res.end();
-        }
-      });
-    });
-    const proxyOrigin = await listenServer(proxyServer);
-
-    try {
-      const { proxyUrl } = sessions.mint(hearthUrl);
-      const base = proxyUrl.replace(/\/$/, "");
-
-      // Passive sync via GET /api/ui/apps populates allowlist automatically
-      const appsRes = await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
-      assert.equal(appsRes.status, 200);
-
-      // Allowlisted external origin succeeds with strict sandbox CSP, ACAO: *, no Set-Cookie
-      const extRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`);
-      assert.equal(extRes.status, 200);
-      assert.equal(extRes.headers["access-control-allow-origin"], "*");
-      assert.equal(extRes.headers["set-cookie"], undefined);
-      assert.equal(extRes.headers["x-frame-options"], undefined);
-      assert.match(String(extRes.headers["content-security-policy"]), /sandbox allow-scripts/);
-      assert.ok(!String(extRes.headers["content-security-policy"]).includes("allow-same-origin"));
-      assert.ok(extRes.body.includes(`href="${base}/__ext/${encodedExt}/app.css"`));
-      assert.ok(extRes.body.includes(`<script src="${base}/__ext/${encodedExt}/__ext_bridge.js"></script>`));
-
-      // CSS asset also rewritten
-      const cssRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/app.css`);
-      assert.equal(cssRes.status, 200);
-      assert.ok(cssRes.body.includes(`url(${base}/__ext/${encodedExt}/bg.png)`));
-
-      // A scriptable document from another origin — an SVG here — is sandboxed and
-      // un-sniffable too, so opening one as a page never runs it with the gateway's origin.
-      const svgRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/logo.svg`);
-      assert.equal(svgRes.status, 200);
-      assert.match(String(svgRes.headers["content-security-policy"]), /^sandbox allow-scripts/);
-      assert.ok(!String(svgRes.headers["content-security-policy"]).includes("allow-same-origin"));
-      assert.equal(svgRes.headers["x-content-type-options"], "nosniff");
-      assert.equal(svgRes.headers["referrer-policy"], "no-referrer");
-      assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
-
-      // CORS for the embed is the proxy's ("*" and no credentials); the upstream's is not relayed.
-      const credsRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/creds`);
-      assert.equal(credsRes.headers["access-control-allow-origin"], "*");
-      assert.equal(credsRes.headers["access-control-allow-credentials"], undefined);
-      assert.equal(credsRes.headers["access-control-max-age"], undefined);
-
-      // POST on /__ext/ is rejected (read-only)
-      const postRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`, { method: "POST" });
-      assert.equal(postRes.status, 405);
-
-      // Non-allowlisted origin is rejected with 403
-      const blockedEnc = Buffer.from("https://evil.example.com", "utf8").toString("base64url");
-      const blockedRes = await httpRequest(`${proxyOrigin}${base}/__ext/${blockedEnc}/`);
-      assert.equal(blockedRes.status, 403);
-
-      // Removing app from /api/ui/apps automatically revokes it from allowlist
-      currentApps = [];
-      await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
-      const revokedRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/`);
-      assert.equal(revokedRes.status, 403);
-    } finally {
-      await closeServer(proxyServer);
-      await closeServer(fakeHearth);
-      await closeServer(externalSite);
-    }
-  });
-
-  it("keeps every external embed request on the allowlisted host, redirects included", async () => {
-    let externalOrigin = "";
-    const externalSite = http.createServer((req, res) => {
-      if (req.url === "/") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(`<!doctype html><html><head></head><body>ext-ok</body></html>`);
-        return;
-      }
-      if (req.url === "/r/self") {
-        res.writeHead(302, { Location: "/" });
-        res.end();
-        return;
-      }
-      if (req.url === "/r/scheme") {
-        // http.request would throw on this scheme; the proxy must refuse it first.
-        res.writeHead(302, { Location: "ftp://127.0.0.1/x" });
-        res.end();
-        return;
-      }
-      if (req.url === "/r/port") {
-        // Same host name on a port nobody allowlisted.
-        res.writeHead(302, { Location: externalOrigin.replace(/:\d+$/, ":9") });
-        res.end();
-        return;
-      }
-      if (req.url === "/r/other") {
-        res.writeHead(302, { Location: "http://evil.example/" });
-        res.end();
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    externalOrigin = await listenServer(externalSite);
-    const encodedExt = Buffer.from(externalOrigin, "utf8").toString("base64url");
-
-    const fakeHearth = http.createServer((req, res) => {
-      if (req.url === "/api/ui/apps") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify([
-            { id: "ext-app", url: `${externalOrigin}/`, widgets: [{ source: "embed", embed: { url: `${externalOrigin}/` } }] },
-          ]),
-        );
-        return;
-      }
-      res.writeHead(404);
-      res.end();
-    });
-    const hearthUrl = await listenServer(fakeHearth);
-
-    const sessions = new ProxySessionStore();
     const handler = createHearthProxyHandler(sessions, { upstreamTimeoutMs: 2000 });
     const proxyServer = http.createServer((req, res) => {
       void handler(req, res).then((handled) => {
@@ -1933,38 +1819,213 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       });
     });
     const proxyOrigin = await listenServer(proxyServer);
+    const { sid, proxyUrl } = sessions.mint(hearthUrl);
+    const base = proxyUrl.replace(/\/$/, "");
+    return {
+      sessions,
+      sid,
+      base,
+      proxyOrigin,
+      externalOrigin,
+      encodedExt,
+      extHits,
+      setApps: (apps) => {
+        currentApps = apps;
+      },
+      close: async () => {
+        await closeServer(proxyServer);
+        await closeServer(fakeHearth);
+        await closeServer(externalSite);
+      },
+    };
+  }
 
+  /** Enters an external embed the way the embedded Hearth does and follows the redirect. */
+  async function enterEmbed(env, { scheme = "", path = "/", search = "" } = {}) {
+    const entry = await httpRequest(`${env.proxyOrigin}${env.base}/__ext/${scheme}${scheme ? "/" : ""}${env.encodedExt}${path}${search}`);
+    return { entry, location: entry.headers.location };
+  }
+
+  it("issues an external embed its own token and serves it under that token alone", async () => {
+    const env = await startEmbedEnvironment();
     try {
-      const { proxyUrl } = sessions.mint(hearthUrl);
-      const base = proxyUrl.replace(/\/$/, "");
-      await httpRequest(`${proxyOrigin}${base}/api/ui/apps`);
+      await httpRequest(`${env.proxyOrigin}${env.base}/api/ui/apps`);
 
-      // A redirect back to the allowlisted origin is followed.
-      const selfRes = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/r/self`, { timeoutMs: 5000 });
+      // The address the embedded Hearth names is only an entry: it redirects, and contacts
+      // nobody. What it redirects to is a token, not the Hearth session.
+      const hitsBefore = env.extHits.length;
+      const { entry, location } = await enterEmbed(env);
+      assert.equal(entry.status, 302);
+      assert.equal(env.extHits.length, hitsBefore, "the entry itself reaches no upstream");
+      assert.match(location, /^\/_openclaw_hearth\/x\/[a-f0-9]{32}\/$/);
+      assert.ok(!location.includes(env.sid), "the redirect names no Hearth session");
+      assert.equal(entry.headers["cache-control"], "no-store");
+      assert.equal(entry.headers["referrer-policy"], "no-referrer");
+      assert.ok(!JSON.stringify(entry.headers).includes(env.sid), "nor do the entry's headers");
+
+      // The page, and everything in it, lives under the token.
+      const tokenBase = location.replace(/\/$/, "");
+      const token = tokenBase.split("/").pop();
+      assert.ok(token && token !== env.sid);
+      const page = await httpRequest(`${env.proxyOrigin}${location}`);
+      assert.equal(page.status, 200);
+      assert.equal(page.headers["access-control-allow-origin"], "*");
+      assert.equal(page.headers["set-cookie"], undefined);
+      assert.equal(page.headers["x-frame-options"], undefined);
+      assert.match(String(page.headers["content-security-policy"]), /^sandbox allow-scripts/);
+      assert.ok(page.body.includes(`href="${tokenBase}/app.css"`));
+      assert.ok(page.body.includes(`<script src="${tokenBase}/__ext_bridge.js"></script>`));
+      assert.ok(!page.body.includes(env.sid), "the page never carries the Hearth session");
+      assert.ok(!JSON.stringify(page.headers).includes(env.sid), "nor do its headers");
+
+      const css = await httpRequest(`${env.proxyOrigin}${tokenBase}/app.css`);
+      assert.ok(css.body.includes(`url(${tokenBase}/bg.png)`));
+      assert.ok(!css.body.includes(env.sid));
+
+      // A scriptable document from another origin is sandboxed and un-sniffable too, so
+      // opening one as a page never runs it with the gateway's origin.
+      const svg = await httpRequest(`${env.proxyOrigin}${tokenBase}/logo.svg`);
+      assert.match(String(svg.headers["content-security-policy"]), /^sandbox allow-scripts/);
+      assert.ok(!String(svg.headers["content-security-policy"]).includes("allow-same-origin"));
+      assert.equal(svg.headers["x-content-type-options"], "nosniff");
+      assert.equal(css.headers["x-content-type-options"], "nosniff");
+
+      // CORS for the embed is the proxy's ("*" and no credentials); the upstream's is not relayed.
+      const creds = await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`);
+      assert.equal(creds.headers["access-control-allow-origin"], "*");
+      assert.equal(creds.headers["access-control-allow-credentials"], undefined);
+      assert.equal(creds.headers["access-control-max-age"], undefined);
+
+      // The bridge script names the token's address only.
+      const bridge = await httpRequest(`${env.proxyOrigin}${tokenBase}/__ext_bridge.js`);
+      assert.match(bridge.body, new RegExp(`var EXT_BASE = "${tokenBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}";`));
+      assert.ok(!bridge.body.includes(env.sid), "the bridge script carries no Hearth session");
+
+      // Read-only, at the token and at the entry alike.
+      for (const url of [`${env.proxyOrigin}${tokenBase}/`, `${env.proxyOrigin}${env.base}/__ext/${env.encodedExt}/`]) {
+        const post = await httpRequest(url, { method: "POST" });
+        assert.equal(post.status, 405, url);
+      }
+
+      // One token per origin: entering again gives the same one; the colour scheme is part of
+      // the path under it, not of the token.
+      const again = await enterEmbed(env);
+      assert.equal(again.location, location);
+      const dark = await enterEmbed(env, { scheme: "dark", path: "/page", search: "?a=1" });
+      assert.equal(dark.location, `${tokenBase}/dark/page?a=1`);
+
+      // A page Hearth no longer embeds loses its token with its place on the board.
+      env.setApps([]);
+      await httpRequest(`${env.proxyOrigin}${env.base}/api/ui/apps`);
+      const revoked = await httpRequest(`${env.proxyOrigin}${location}`);
+      assert.equal(revoked.status, 401);
+      const reentered = await enterEmbed(env);
+      assert.equal(reentered.entry.status, 403, "and it cannot just come back");
+      assert.equal(reentered.location, undefined);
+    } finally {
+      await env.close();
+    }
+  });
+
+  it("keeps every external embed request on the allowlisted host, redirects included", async () => {
+    const env = await startEmbedEnvironment();
+    try {
+      await httpRequest(`${env.proxyOrigin}${env.base}/api/ui/apps`);
+      const { location } = await enterEmbed(env);
+      const tokenBase = location.replace(/\/$/, "");
+
+      // A redirect back to the same origin is followed.
+      const selfRes = await httpRequest(`${env.proxyOrigin}${tokenBase}/r/self`);
       assert.equal(selfRes.status, 200);
       assert.match(selfRes.body, /ext-ok/);
 
       // Any other scheme, port or host is refused before a connection is opened.
       for (const hop of ["scheme", "port", "other"]) {
-        const res = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}/r/${hop}`, { timeoutMs: 5000 });
+        const res = await httpRequest(`${env.proxyOrigin}${tokenBase}/r/${hop}`, { timeoutMs: 5000 });
         assert.equal(res.status, 502, hop);
         assert.equal(JSON.parse(res.body).error.code, "redirect_blocked", hop);
       }
 
-      // A network-path suffix under the embed is a path on the allowlisted host, nothing else.
-      const slashed = await httpRequest(`${proxyOrigin}${base}/__ext/${encodedExt}//evil.example/`, {
-        timeoutMs: 5000,
-      });
+      // A network-path suffix under the embed is a path on the bound origin, nothing else.
+      const slashed = await httpRequest(`${env.proxyOrigin}${tokenBase}//evil.example/`, { timeoutMs: 5000 });
       assert.equal(slashed.status, 404);
       assert.doesNotMatch(slashed.body, /evil\.example/);
+
+      // Non-allowlisted origins are refused at the entry: no token, no redirect.
+      const blockedEnc = Buffer.from("https://evil.example.com", "utf8").toString("base64url");
+      const blocked = await enterEmbed({ ...env, encodedExt: blockedEnc });
+      assert.equal(blocked.entry.status, 403);
+      assert.equal(blocked.location, undefined);
     } finally {
-      await closeServer(proxyServer);
-      await closeServer(fakeHearth);
-      await closeServer(externalSite);
+      await env.close();
+    }
+  });
+
+  it("never lets an external embed at the Hearth session", async () => {
+    let clock = 1_000_000;
+    const env = await startEmbedEnvironment({ sessions: new ProxySessionStore(() => clock) });
+    try {
+      await httpRequest(`${env.proxyOrigin}${env.base}/api/ui/apps`);
+      const { location } = await enterEmbed(env);
+      const tokenBase = location.replace(/\/$/, "");
+      const token = tokenBase.split("/").pop();
+
+      // The token is the embed's whole authority: on the Hearth session's routes, on its bridge
+      // script, and as a session id of its own, it is worth nothing.
+      const mainWithToken = await httpRequest(`${env.proxyOrigin}/_openclaw_hearth/s/${token}/api/ui/apps`, {
+        headers: { Origin: "null" },
+      });
+      assert.equal(mainWithToken.status, 401);
+      assert.equal(JSON.parse(mainWithToken.body).error.code, "session_expired");
+      const bridgeWithToken = await httpRequest(`${env.proxyOrigin}/_openclaw_hearth/s/${token}/__bridge.js`);
+      assert.equal(bridgeWithToken.status, 401);
+      const writeWithToken = await httpRequest(`${env.proxyOrigin}/_openclaw_hearth/s/${token}/api/write`, {
+        method: "POST",
+        headers: { Origin: "null", "Sec-Fetch-Site": "cross-site" },
+        body: "{}",
+      });
+      assert.equal(writeWithToken.status, 401);
+      assert.deepEqual(env.extHits, [], "none of that reached the site: the entry only redirects");
+      const unknown = await httpRequest(`${env.proxyOrigin}/_openclaw_hearth/x/${"0".repeat(32)}/`);
+      assert.equal(unknown.status, 401);
+
+      // A token opens one origin: every path under it goes to that site.
+      await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`);
+      assert.deepEqual(env.extHits.map((hit) => hit.url), ["/creds"]);
+
+      // A preflight is offered no more than the capability in the path allows.
+      const preflight = (url) =>
+        httpRequest(`${env.proxyOrigin}${url}`, {
+          method: "OPTIONS",
+          headers: { Origin: "null", "Access-Control-Request-Method": "POST" },
+        });
+      const embedPreflight = await preflight(`${tokenBase}/api/x`);
+      assert.equal(embedPreflight.status, 204);
+      assert.equal(embedPreflight.headers["access-control-allow-methods"], "GET, HEAD");
+      const entryPreflight = await preflight(`${env.base}/__ext/${env.encodedExt}/api/x`);
+      assert.equal(entryPreflight.headers["access-control-allow-methods"], "GET, HEAD");
+      // The Hearth session itself does write.
+      const mainPreflight = await preflight(`${env.base}/api/ui/apps`);
+      assert.equal(mainPreflight.headers["access-control-allow-methods"], "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+
+      // The token expires on its own, however active its page; the entry then issues a new one.
+      clock += 6 * 60 * 60 * 1000 + 1;
+      const expired = await httpRequest(`${env.proxyOrigin}${tokenBase}/`);
+      assert.equal(expired.status, 401);
+      const renewed = await enterEmbed(env);
+      assert.equal(renewed.entry.status, 302);
+      assert.match(renewed.location, /^\/_openclaw_hearth\/x\/[a-f0-9]{32}\/$/);
+      assert.notEqual(renewed.location, location);
+
+      // It lives and dies with the session: a disconnect or a new connection ends it.
+      env.sessions.clear();
+      const cleared = await httpRequest(`${env.proxyOrigin}${renewed.location}`);
+      assert.equal(cleared.status, 401);
+    } finally {
+      await env.close();
     }
   });
 });
-
 describe("gateway feature operations through the OpenClaw SDK", () => {
   // The SDK validates every input and output against the contract (additionalProperties:
   // false), so exercising the real registration path proves the wire shape stays valid.
