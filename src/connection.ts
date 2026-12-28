@@ -238,7 +238,7 @@ function httpGetJson(urlStr: string, timeoutMs: number): Promise<HttpJsonResult>
         method: "GET",
         headers: {
           Accept: "application/json",
-          "User-Agent": "openclaw-hearth/0.1.2",
+          "User-Agent": "openclaw-hearth/0.1.3",
         },
         timeout: timeoutMs,
       },
@@ -374,7 +374,7 @@ export async function fetchHearthExternalOrigins(
         method: "GET",
         headers: {
           Accept: "application/json",
-          "User-Agent": "openclaw-hearth/0.1.2",
+          "User-Agent": "openclaw-hearth/0.1.3",
         },
         timeout: timeoutMs,
       },
