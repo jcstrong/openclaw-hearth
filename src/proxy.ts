@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 import {
   HOST_TOKEN_KEYS,
   renderBridgeScript,
+  renderReadonlyBridgeScript,
   sanitizeHostTokens,
   type HostColorScheme,
   type HostTokenKey,
@@ -26,24 +27,25 @@ import {
 } from "./i18n/index.js";
 
 export const PROXY_ROUTE_PREFIX = "/_openclaw_hearth";
+export const WRITE_TOKEN_HEADER = "x-openclaw-hearth-write";
+/** Where widgets and official builtin pages live under their own read-only tokens. */
+export const SUBPAGE_ROUTE_PREFIX = `${PROXY_ROUTE_PREFIX}/w`;
 
 const SESSION_PATH_RE = /^\/_openclaw_hearth\/s\/([a-f0-9]{32})(\/.*)?$/;
 const EXT_PATH_RE = /^\/__ext\/(?:(dark|light|auto)\/)?([A-Za-z0-9_-]{4,256})(\/.*)?$/;
 /** Where an external embed lives once it holds its own token: no Hearth session in the URL. */
 const EXT_ROUTE_PREFIX = `${PROXY_ROUTE_PREFIX}/x`;
 const EXT_TOKEN_PATH_RE = /^\/_openclaw_hearth\/x\/([a-f0-9]{32})(?:\/(dark|light|auto))?(\/.*)?$/;
-/**
- * Whether a request is for an external embed — the token route, or the session path that issues
- * one. Their capability is read-only, so a preflight for them offers nothing else.
- */
-function isExternalEmbedRoute(pathname: string): boolean {
-  return EXT_TOKEN_PATH_RE.test(pathname) || /^\/_openclaw_hearth\/s\/[a-f0-9]{32}\/__ext(?:\/|$)/.test(pathname);
-}
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SUBPAGE_TOKEN_PATH_RE = /^\/_openclaw_hearth\/w\/([a-f0-9]{32})(\/.*)?$/;
+const SESSION_IDLE_TTL_MS = 6 * 60 * 60 * 1000;
+const SESSION_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWLIST_REFRESH_COOLDOWN_MS = 3000;
 /** Absolute lifetime of an external-embed token, however active the page using it is. */
 const EXTERNAL_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
+/** Absolute lifetime of a widget/builtin read-only token, however active the page using it is. */
+const SUBPAGE_TOKEN_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_SESSIONS = 32;
+const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_REWRITE_BYTES = 8 * 1024 * 1024;
 /** Decoded (content-encoding removed) body the proxy holds for one response. */
 const MAX_DECODED_BYTES = 8 * 1024 * 1024;
@@ -80,11 +82,10 @@ const EMBED_SANDBOX_DIRECTIVE =
 const EMBED_OWNED_DIRECTIVE_RE =
   /^(?:frame-ancestors|upgrade-insecure-requests|block-all-mixed-content)\b/i;
 /** Request headers a preflight may ask for on behalf of the embedded frame. */
-const PREFLIGHT_ALLOWED_HEADERS = [
+const PREFLIGHT_READONLY_HEADERS = [
   "accept",
   "accept-language",
   "cache-control",
-  "content-type",
   "if-match",
   "if-modified-since",
   "if-none-match",
@@ -94,6 +95,11 @@ const PREFLIGHT_ALLOWED_HEADERS = [
   "pragma",
   "range",
   "x-hearth-locale",
+];
+const PREFLIGHT_MAIN_HEADERS = [
+  ...PREFLIGHT_READONLY_HEADERS,
+  "content-type",
+  WRITE_TOKEN_HEADER,
 ];
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -143,6 +149,8 @@ export interface ClientContext {
 
 interface ProxySession {
   sid: string;
+  /** Non-URL write capability injected only into the main frame's `__bridge.js` closure. */
+  writeToken: string;
   targetUrl: string;
   /**
    * Origin of `targetUrl` as minted ("" when it is not an http(s) origin). Every proxied
@@ -330,9 +338,22 @@ interface ExternalEmbedToken {
   createdAt: number;
 }
 
+export type SubpageScope = "widget" | "builtin";
+
+/**
+ * A read-only capability for Hearth widgets (`/w/*`) or official builtin pages (`/apps/<id>/`).
+ * Neither holds the main session id or write token, and each is restricted to an explicit allowlist.
+ */
+interface SubpageToken {
+  sid: string;
+  scope: SubpageScope;
+  createdAt: number;
+}
+
 export class ProxySessionStore {
   private readonly sessions = new Map<string, ProxySession>();
   private readonly externalTokens = new Map<string, ExternalEmbedToken>();
+  private readonly subpageTokens = new Map<string, SubpageToken>();
   private readonly activeStreams = new Set<() => void>();
   private readonly now: () => number;
 
@@ -352,12 +373,14 @@ export class ProxySessionStore {
     initialExternalOrigins: string[] = [],
     locale: string = "",
     client: ClientContext = { origin: "", scheme: "", tokens: {} },
-  ): { sid: string; proxyUrl: string } {
+  ): { sid: string; proxyUrl: string; writeToken: string } {
     this.prune();
     const sid = crypto.randomBytes(16).toString("hex");
+    const writeToken = crypto.randomBytes(16).toString("hex");
     const now = this.now();
     this.sessions.set(sid, {
       sid,
+      writeToken,
       targetUrl,
       targetOrigin: originOf(targetUrl),
       locale,
@@ -383,6 +406,7 @@ export class ProxySessionStore {
     return {
       sid,
       proxyUrl: `${PROXY_ROUTE_PREFIX}/s/${sid}/`,
+      writeToken,
     };
   }
 
@@ -411,15 +435,17 @@ export class ProxySessionStore {
     return this.now() - sess.lastAllowlistRefreshAt >= ALLOWLIST_REFRESH_COOLDOWN_MS;
   }
 
-  get(sid: string): ProxySession | null {
+  get(sid: string, options: { touch?: boolean } = {}): ProxySession | null {
     const sess = this.sessions.get(sid);
     if (!sess) return null;
     const now = this.now();
-    if (now - sess.lastUsedAt > SESSION_TTL_MS) {
+    if (now - sess.lastUsedAt > SESSION_IDLE_TTL_MS || now - sess.createdAt >= SESSION_MAX_TTL_MS) {
       this.deleteSession(sid);
       return null;
     }
-    sess.lastUsedAt = now;
+    if (options.touch !== false) {
+      sess.lastUsedAt = now;
+    }
     return sess;
   }
 
@@ -448,7 +474,7 @@ export class ProxySessionStore {
       this.externalTokens.delete(token);
       return null;
     }
-    const sess = this.get(cap.sid);
+    const sess = this.get(cap.sid, { touch: false });
     if (!sess) {
       this.deleteExternalTokens(cap.sid);
       return null;
@@ -456,9 +482,43 @@ export class ProxySessionStore {
     return { sess, origin: cap.origin };
   }
 
+  /**
+   * The read-only capability for a Hearth subpage scope (`widget` or `builtin`) under a live
+   * session. Reused while fresh; null when the parent session is gone.
+   */
+  subpageToken(sid: string, scope: SubpageScope): string | null {
+    if (!this.sessions.has(sid)) return null;
+    for (const [token, cap] of this.subpageTokens) {
+      if (cap.sid === sid && cap.scope === scope) {
+        if (this.now() - cap.createdAt < SUBPAGE_TOKEN_TTL_MS) return token;
+        this.subpageTokens.delete(token);
+      }
+    }
+    const token = crypto.randomBytes(16).toString("hex");
+    this.subpageTokens.set(token, { sid, scope, createdAt: this.now() });
+    return token;
+  }
+
+  /** Resolves a read-only subpage token without refreshing the parent session's idle timer. */
+  resolveSubpageToken(token: string): { sess: ProxySession; scope: SubpageScope } | null {
+    const cap = this.subpageTokens.get(token);
+    if (!cap) return null;
+    if (this.now() - cap.createdAt >= SUBPAGE_TOKEN_TTL_MS) {
+      this.subpageTokens.delete(token);
+      return null;
+    }
+    const sess = this.get(cap.sid, { touch: false });
+    if (!sess) {
+      this.deleteSubpageTokens(cap.sid);
+      return null;
+    }
+    return { sess, scope: cap.scope };
+  }
+
   clear(): void {
     this.sessions.clear();
     this.externalTokens.clear();
+    this.subpageTokens.clear();
     for (const close of [...this.activeStreams]) {
       try {
         close();
@@ -475,19 +535,79 @@ export class ProxySessionStore {
     }
   }
 
+  private deleteSubpageTokens(sid: string): void {
+    for (const [token, cap] of this.subpageTokens) {
+      if (cap.sid === sid) this.subpageTokens.delete(token);
+    }
+  }
+
   private deleteSession(sid: string): void {
     this.sessions.delete(sid);
     this.deleteExternalTokens(sid);
+    this.deleteSubpageTokens(sid);
   }
 
   private prune(): void {
     const now = this.now();
     for (const [key, sess] of this.sessions) {
-      if (now - sess.lastUsedAt > SESSION_TTL_MS) {
+      if (now - sess.lastUsedAt > SESSION_IDLE_TTL_MS || now - sess.createdAt >= SESSION_MAX_TTL_MS) {
         this.deleteSession(key);
       }
     }
+    for (const [token, cap] of this.externalTokens) {
+      if (now - cap.createdAt >= EXTERNAL_TOKEN_TTL_MS || !this.sessions.has(cap.sid)) {
+        this.externalTokens.delete(token);
+      }
+    }
+    for (const [token, cap] of this.subpageTokens) {
+      if (now - cap.createdAt >= SUBPAGE_TOKEN_TTL_MS || !this.sessions.has(cap.sid)) {
+        this.subpageTokens.delete(token);
+      }
+    }
   }
+}
+
+/** Constant-time verification of the main frame's non-URL write capability header. */
+export function isWriteTokenValid(
+  expected: string,
+  provided: string | string[] | undefined,
+): boolean {
+  if (typeof provided !== "string" || !expected) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(provided, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+const WIDGET_ALLOW_PATTERNS = [
+  /^\/w(?:\/.*)?$/,
+  /^\/api\/apps\/[^/]+\/integrations\/[^/]+\/proxy(?:\/.*)?$/,
+  /^\/apps\/[a-z0-9][a-z0-9-]*\/api\/metrics$/,
+  /^\/api\/apps\/[^/]+\/icon$/,
+];
+
+const BUILTIN_ALLOW_PATTERNS = [
+  /^\/apps\/[a-z0-9][a-z0-9-]*(?:\/(?:api\/metrics)?)?$/,
+  /^\/w\/_kit\/(?:kit\.css|kit\.js)$/,
+  /^\/api\/apps\/[^/]+\/icon$/,
+];
+
+/** Whether a path is allowed under the read-only token for a widget or official builtin page. */
+export function isReadonlySubpagePathAllowed(scope: SubpageScope, restPath: string): boolean {
+  if (isAmbiguousProxyPath(restPath)) return false;
+  if (scope === "widget") {
+    return WIDGET_ALLOW_PATTERNS.some((re) => re.test(restPath));
+  }
+  if (restPath === "/api/theme" || restPath === "/api/settings" || restPath === "/__ro_bridge.js") {
+    return true;
+  }
+  return BUILTIN_ALLOW_PATTERNS.some((re) => re.test(restPath));
+}
+
+function classifyReadonlySubpageEntry(restPath: string): SubpageScope | null {
+  if (restPath === "/w" || restPath.startsWith("/w/")) return "widget";
+  if (restPath.startsWith("/apps/")) return "builtin";
+  return null;
 }
 
 export function rewriteMainHtml(html: string, sessionBase: string): string {
@@ -505,9 +625,9 @@ export function rewriteMainHtml(html: string, sessionBase: string): string {
   return out;
 }
 
-export function rewriteBuiltinAppHtml(html: string, sessionBase: string): string {
-  const bridgeTag = `<script src="${sessionBase}/__bridge.js"></script>`;
-  let out = rewriteWidgetText(html, sessionBase);
+export function rewriteBuiltinAppHtml(html: string, roBase: string): string {
+  const bridgeTag = `<script src="${roBase}/__ro_bridge.js"></script>`;
+  let out = rewriteWidgetText(html, roBase);
   if (/<head(?:\s[^>]*)?>/i.test(out)) {
     out = out.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${bridgeTag}`);
   } else {
@@ -671,6 +791,10 @@ async function beginExternalEmbed(
   }
 
   const locale = requestLocale(req, sess);
+  if (isAmbiguousProxyPath(extRestPath || "/")) {
+    respondProxyError(res, 400, "bad_request", {}, locale);
+    return;
+  }
   const extOrigin = decodeExternalOrigin(encodedOrigin);
   if (!extOrigin) {
     respondProxyError(res, 400, "invalid_origin", {}, locale);
@@ -727,6 +851,10 @@ async function handleExternalEmbedProxy(
   }
 
   const locale = requestLocale(req, sess);
+  if (isAmbiguousProxyPath(extRestPath || "/")) {
+    respondProxyError(res, 400, "bad_request", {}, locale);
+    return;
+  }
   // The token was issued for an origin Hearth embeds at that time; a page Hearth has since
   // dropped loses its tokens (see `updateAllowedExternalOrigins`), and is refused here too.
   if (!sessions.isExternalOriginAllowed(sess.sid, extOrigin)) {
@@ -738,7 +866,6 @@ async function handleExternalEmbedProxy(
     const script = Buffer.from(renderExternalBridgeScript(extBase, scheme), "utf8");
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-    res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Length", String(script.byteLength));
@@ -747,15 +874,22 @@ async function handleExternalEmbedProxy(
   }
 
   // Every upstream request of this embed — the first one and each redirect hop — must be
-  // http(s) (`http.request` throws on any other scheme) and must address the token's
-  // origin, that host with or without a leading `www.`, or another allowlisted origin.
-  const extHost = new URL(extOrigin).host;
-  const isExtTargetAllowed = (url: URL): boolean =>
-    (url.protocol === "http:" || url.protocol === "https:") &&
-    (sessions.isExternalOriginAllowed(sess.sid, url.origin) ||
-      url.host === extHost ||
-      url.host === `www.${extHost}` ||
-      extHost === `www.${url.host}`);
+  // bound to the token's single origin (same host with or without a leading `www.`), and
+  // never downgrade HTTPS to HTTP or jump to another allowlisted app's origin.
+  const boundUrl = new URL(extOrigin);
+  const boundHost = boundUrl.host;
+  const boundProtocol = boundUrl.protocol;
+  const isExtTargetAllowed = (url: URL): boolean => {
+    const protocolAllowed =
+      url.protocol === boundProtocol ||
+      (boundProtocol === "http:" && url.protocol === "https:");
+    return (
+      protocolAllowed &&
+      (url.host === boundHost ||
+        url.host === `www.${boundHost}` ||
+        boundHost === `www.${url.host}`)
+    );
+  };
 
   const forward = async (targetUrlStr: string, redirectsLeft: number): Promise<void> => {
     let targetUrl: URL;
@@ -858,7 +992,6 @@ async function handleExternalEmbedProxy(
               }
               res.setHeader(k, v);
             }
-            res.setHeader("Access-Control-Allow-Origin", "*");
             // Nothing from another origin may run as a document with the gateway's origin,
             // whether it is the embedded page or a scriptable document (an SVG, say) opened
             // on its own.
@@ -950,6 +1083,334 @@ async function handleExternalEmbedProxy(
 
   const targetPath = extRestPath || "/";
   await forward(`${extOrigin}${targetPath}${search}`, 3);
+}
+
+/**
+ * Entry for Hearth widgets (`/w/*`) and official builtin pages (`/apps/<id>/`).
+ * Redirects to a separate read-only capability route so neither page ever holds the main
+ * Hearth session id or write token.
+ */
+function beginReadonlySubpage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessions: ProxySessionStore,
+  sess: ProxySession,
+  scope: SubpageScope,
+  restPath: string,
+  search: string,
+): void {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    res.setHeader("Allow", "GET, HEAD");
+    res.end();
+    return;
+  }
+  const locale = requestLocale(req, sess);
+  if (isAmbiguousProxyPath(restPath)) {
+    respondProxyError(res, 400, "bad_request", {}, locale);
+    return;
+  }
+  if (!isReadonlySubpagePathAllowed(scope, restPath)) {
+    respondProxyError(res, 403, "readonly_route_denied", {}, locale);
+    return;
+  }
+  const token = sessions.subpageToken(sess.sid, scope);
+  if (!token) {
+    respondProxyError(res, 401, "session_expired", {}, locale);
+    return;
+  }
+  res.statusCode = 302;
+  res.setHeader("Location", `${SUBPAGE_ROUTE_PREFIX}/${token}${restPath}${search}`);
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.end();
+}
+
+/**
+ * Serves a Hearth widget or official builtin page under its own read-only token.
+ * Only `GET`/`HEAD` requests matching the scope's explicit read-only allowlist reach Hearth,
+ * and `Sec-Fetch-Site: same-origin` is never forged.
+ */
+async function handleReadonlySubpageProxy(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sess: ProxySession,
+  upstreamTimeoutMs: number,
+  budget: RewriteBudget,
+  roBase: string,
+  scope: SubpageScope,
+  restPath: string,
+  search: string,
+  opaqueOrigin: boolean,
+): Promise<void> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    res.setHeader("Allow", "GET, HEAD");
+    res.end();
+    return;
+  }
+  const locale = requestLocale(req, sess);
+  if (isAmbiguousProxyPath(restPath)) {
+    respondProxyError(res, 400, "bad_request", {}, locale);
+    return;
+  }
+  if (!isReadonlySubpagePathAllowed(scope, restPath)) {
+    respondProxyError(res, 403, "readonly_route_denied", {}, locale);
+    return;
+  }
+
+  if (scope === "builtin" && restPath === "/__ro_bridge.js") {
+    const script = Buffer.from(
+      renderReadonlyBridgeScript(roBase, {
+        locale: sess.locale,
+        scheme: sess.client.scheme || undefined,
+        tokens: sess.client.tokens,
+      }),
+      "utf8",
+    );
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Length", String(script.byteLength));
+    res.end(req.method === "HEAD" ? undefined : script);
+    return;
+  }
+
+  let upstreamUrl: URL;
+  try {
+    upstreamUrl = new URL(`${restPath}${search}`, sess.targetUrl);
+  } catch {
+    respondProxyError(res, 502, "bad_upstream", {}, locale);
+    return;
+  }
+  if (!sess.targetOrigin || upstreamUrl.origin !== sess.targetOrigin) {
+    respondProxyError(res, 502, "bad_upstream", {}, locale);
+    return;
+  }
+
+  const hopNominees = connectionNominees(req.headers);
+  const outHeaders: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (!FORWARDED_REQUEST_HEADERS.has(lower)) continue;
+    if (lower === "content-length" || lower === "content-type") continue;
+    if (HOP_BY_HOP_HEADERS.has(lower) || hopNominees.has(lower)) continue;
+    outHeaders[lower] = value;
+  }
+  outHeaders["host"] = upstreamUrl.host;
+  if (sess.locale && !outHeaders["x-hearth-locale"]) {
+    outHeaders["x-hearth-locale"] = sess.locale;
+  }
+  if (opaqueOrigin) {
+    outHeaders["origin"] = "null";
+  }
+  const mayRewrite =
+    (scope === "builtin" && /^\/apps\/[a-z0-9][a-z0-9-]*\/?$/.test(restPath)) ||
+    (scope === "widget" && restPath.startsWith("/w/"));
+  if (mayRewrite) {
+    outHeaders["accept-encoding"] = "identity";
+  }
+  const embedSelfOrigins = sess.client.origin
+    ? [sess.client.origin]
+    : hostHeaderOrigins(typeof req.headers.host === "string" ? req.headers.host : undefined);
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const transport = upstreamUrl.protocol === "https:" ? https : http;
+    const proxyReq = transport.request(
+      {
+        protocol: upstreamUrl.protocol,
+        hostname: upstreamUrl.hostname,
+        port: upstreamUrl.port || (upstreamUrl.protocol === "https:" ? 443 : 80),
+        path: `${upstreamUrl.pathname}${upstreamUrl.search}`,
+        method: req.method ?? "GET",
+        headers: outHeaders,
+        timeout: upstreamTimeoutMs,
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode ?? 502;
+        const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
+        const loc = upstreamRes.headers.location;
+        if (
+          typeof loc === "string" &&
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308)
+        ) {
+          try {
+            const nextUrl = new URL(loc, upstreamUrl);
+            if (
+              nextUrl.origin === sess.targetOrigin &&
+              isReadonlySubpagePathAllowed(scope, nextUrl.pathname)
+            ) {
+              upstreamRes.resume();
+              res.statusCode = status;
+              res.setHeader("Location", `${roBase}${nextUrl.pathname}${nextUrl.search}`);
+              res.setHeader("Cache-Control", "no-store");
+              res.setHeader("Referrer-Policy", "no-referrer");
+              res.setHeader("X-Content-Type-Options", "nosniff");
+              res.end();
+              done();
+              return;
+            }
+          } catch {
+            // Fall through to redirect_blocked
+          }
+          upstreamRes.resume();
+          respondProxyError(res, 502, "redirect_blocked", {}, locale);
+          done();
+          return;
+        }
+
+        const needsRewrite =
+          req.method !== "HEAD" &&
+          ((scope === "builtin" &&
+            /^\/apps\/[a-z0-9][a-z0-9-]*\/?$/.test(restPath) &&
+            contentType.includes("text/html")) ||
+            (scope === "widget" &&
+              restPath.startsWith("/w/") &&
+              (contentType.includes("text/html") ||
+                contentType.includes("javascript") ||
+                contentType.includes("text/css"))));
+        const embedCsp = isScriptableDocumentType(contentType)
+          ? composeEmbedCsp(upstreamRes.headers["content-security-policy"], embedSelfOrigins)
+          : null;
+
+        const copyHeaders = (dropLengthAndEncoding: boolean) => {
+          for (const [k, v] of Object.entries(upstreamRes.headers)) {
+            if (v === undefined) continue;
+            const lower = k.toLowerCase();
+            if (
+              HOP_BY_HOP_HEADERS.has(lower) ||
+              lower === "set-cookie" ||
+              lower === "x-frame-options" ||
+              lower === "cross-origin-resource-policy" ||
+              lower === "cross-origin-embedder-policy" ||
+              lower === "location"
+            ) {
+              continue;
+            }
+            if (dropLengthAndEncoding && (lower === "content-length" || lower === "content-encoding")) {
+              continue;
+            }
+            if (lower.startsWith("access-control-")) continue;
+            if (opaqueOrigin && lower === "vary") {
+              res.setHeader("Vary", withVary(v, "Origin"));
+              continue;
+            }
+            if (embedCsp !== null && lower === "content-security-policy") continue;
+            res.setHeader(k, v);
+          }
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          if (embedCsp !== null) {
+            res.setHeader("Content-Security-Policy", embedCsp);
+          }
+          if (contentType.includes("text/html")) {
+            res.setHeader("Referrer-Policy", "no-referrer");
+          }
+        };
+
+        if (needsRewrite) {
+          budget
+            .run((signal) =>
+              budget.decode(
+                (inner) => collectResponseBody(upstreamRes, MAX_REWRITE_BYTES, inner),
+                upstreamRes.headers["content-encoding"],
+                signal,
+              ),
+            )
+            .then(({ decoded }) => {
+              const rawText = decoded.toString("utf8");
+              const rewritten =
+                scope === "builtin"
+                  ? rewriteBuiltinAppHtml(rawText, roBase)
+                  : rewriteWidgetText(rawText, roBase);
+              const outBuf = Buffer.from(rewritten, "utf8");
+              if (outBuf.byteLength > MAX_REWRITTEN_BYTES) {
+                throw new ProxyResponseError({ code: "proxy.too_large" });
+              }
+              res.statusCode = status;
+              copyHeaders(true);
+              res.setHeader("Content-Length", String(outBuf.byteLength));
+              res.end(outBuf);
+              done();
+            })
+            .catch((err) => {
+              const bounded = boundedProcessingFailure(err);
+              if (bounded) {
+                respondProxyError(res, bounded.status, bounded.code, {}, locale);
+              } else {
+                respondProxyError(
+                  res,
+                  502,
+                  "hearth_proxy_error",
+                  proxyErrorDetail(err, "rewrite_failed"),
+                  locale,
+                );
+              }
+              done();
+            });
+          return;
+        }
+
+        res.statusCode = status;
+        copyHeaders(false);
+        upstreamRes.on("error", () => {
+          if (!res.writableEnded) res.end();
+          done();
+        });
+        res.on("close", () => {
+          upstreamRes.destroy();
+          proxyReq.destroy();
+          done();
+        });
+        upstreamRes.pipe(res);
+        res.on("finish", done);
+      },
+    );
+    proxyReq.on("timeout", () => {
+      proxyReq.destroy(Object.assign(new Error("Upstream timed out"), { code: "ETIMEDOUT" }));
+    });
+    proxyReq.on("error", (err) => {
+      respondProxyError(
+        res,
+        502,
+        "hearth_unreachable",
+        { params: { message: networkReason(err, upstreamUrl.host, locale) } },
+        locale,
+      );
+      done();
+    });
+    req.on("aborted", () => {
+      proxyReq.destroy();
+      done();
+    });
+    proxyReq.end();
+  });
+}
+
+function respondPreflight(res: ServerResponse, allowMethods: string, allowHeaders: readonly string[]): void {
+  res.statusCode = 204;
+  res.setHeader("Access-Control-Allow-Methods", allowMethods);
+  res.setHeader("Access-Control-Allow-Headers", allowHeaders.join(", "));
+  res.setHeader("Access-Control-Max-Age", "86400");
+  res.end();
+}
+
+function isSameHostOrigin(origin: string, hostHeader: string | string[] | undefined): boolean {
+  const hostText = String(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader ?? "").trim();
+  if (!origin || !hostText) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === hostText.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 type ProxyErrorDetail = {
@@ -1288,23 +1749,6 @@ export function createHearthProxyHandler(
     if (opaqueOrigin) {
       res.setHeader("Access-Control-Allow-Origin", "null");
       res.setHeader("Vary", "Origin");
-      // The frame's preflights are answered here, for exactly the headers the proxy
-      // forwards, instead of being relayed to Hearth (which answers CORS for a few routes
-      // only). `Origin: null` names no frame in particular, so what is offered is no more than
-      // the capability in the path allows: the Hearth session reads and writes, an external
-      // embed's token only reads.
-      if (req.method === "OPTIONS") {
-        req.resume();
-        res.statusCode = 204;
-        res.setHeader(
-          "Access-Control-Allow-Methods",
-          isExternalEmbedRoute(parsed.pathname) ? "GET, HEAD" : "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-        );
-        res.setHeader("Access-Control-Allow-Headers", PREFLIGHT_ALLOWED_HEADERS.join(", "));
-        res.setHeader("Access-Control-Max-Age", "86400");
-        res.end();
-        return true;
-      }
     }
 
     // An external embed holding its own token. The token is the whole authority here: it is
@@ -1319,6 +1763,27 @@ export function createHearthProxyHandler(
       const token = extTokenMatch[1];
       const scheme = (extTokenMatch[2] as ExternalColorScheme | undefined) ?? "auto";
       const schemeSegment = extTokenMatch[2] ? `/${extTokenMatch[2]}` : "";
+      const extRestPath = extTokenMatch[3] || "/";
+      const extLocale = requestLocale(req, resolved.sess);
+      if (isAmbiguousProxyPath(extRestPath)) {
+        respondProxyError(res, 400, "bad_request", {}, extLocale);
+        return true;
+      }
+      if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+        res.statusCode = 405;
+        res.setHeader("Allow", "GET, HEAD");
+        res.end();
+        return true;
+      }
+      if (!sessions.isExternalOriginAllowed(resolved.sess.sid, resolved.origin)) {
+        respondProxyError(res, 403, "origin_not_allowlisted", {}, extLocale);
+        return true;
+      }
+      if (opaqueOrigin && req.method === "OPTIONS") {
+        req.resume();
+        respondPreflight(res, "GET, HEAD", PREFLIGHT_READONLY_HEADERS);
+        return true;
+      }
       await handleExternalEmbedProxy(
         req,
         res,
@@ -1329,8 +1794,52 @@ export function createHearthProxyHandler(
         `${EXT_ROUTE_PREFIX}/${token}${schemeSegment}`,
         scheme,
         resolved.origin,
-        extTokenMatch[3] || "/",
+        extRestPath,
         parsed.search,
+      );
+      return true;
+    }
+
+    // A Hearth widget or official builtin page holding its own read-only token.
+    const subpageMatch = SUBPAGE_TOKEN_PATH_RE.exec(parsed.pathname);
+    if (subpageMatch) {
+      const resolved = sessions.resolveSubpageToken(subpageMatch[1]);
+      if (!resolved) {
+        respondProxyError(res, 401, "session_expired", {}, requestLocale(req));
+        return true;
+      }
+      const subRestPath = subpageMatch[2] || "/";
+      const subLocale = requestLocale(req, resolved.sess);
+      if (isAmbiguousProxyPath(subRestPath)) {
+        respondProxyError(res, 400, "bad_request", {}, subLocale);
+        return true;
+      }
+      if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+        res.statusCode = 405;
+        res.setHeader("Allow", "GET, HEAD");
+        res.end();
+        return true;
+      }
+      if (!isReadonlySubpagePathAllowed(resolved.scope, subRestPath)) {
+        respondProxyError(res, 403, "readonly_route_denied", {}, subLocale);
+        return true;
+      }
+      if (opaqueOrigin && req.method === "OPTIONS") {
+        req.resume();
+        respondPreflight(res, "GET, HEAD", PREFLIGHT_READONLY_HEADERS);
+        return true;
+      }
+      await handleReadonlySubpageProxy(
+        req,
+        res,
+        resolved.sess,
+        upstreamTimeoutMs,
+        budget,
+        `${SUBPAGE_ROUTE_PREFIX}/${subpageMatch[1]}`,
+        resolved.scope,
+        subRestPath,
+        parsed.search,
+        opaqueOrigin,
       );
       return true;
     }
@@ -1342,7 +1851,7 @@ export function createHearthProxyHandler(
     }
 
     const sid = match[1];
-    const sess = sessions.get(sid);
+    const sess = sessions.get(sid, { touch: req.method !== "OPTIONS" });
     if (!sess) {
       respondProxyError(res, 401, "session_expired", {}, requestLocale(req));
       return true;
@@ -1352,6 +1861,11 @@ export function createHearthProxyHandler(
     const restPath = match[2];
     const locale = requestLocale(req, sess);
     if (!restPath) {
+      if (opaqueOrigin && req.method === "OPTIONS") {
+        req.resume();
+        respondPreflight(res, "GET, HEAD", PREFLIGHT_READONLY_HEADERS);
+        return true;
+      }
       res.statusCode = 302;
       res.setHeader("Location", `${sessionBase}/${parsed.search}`);
       res.setHeader("Cache-Control", "no-store");
@@ -1363,6 +1877,26 @@ export function createHearthProxyHandler(
     // host; refuse it before anything is forwarded.
     if (isAmbiguousProxyPath(restPath)) {
       respondProxyError(res, 400, "bad_request", {}, locale);
+      return true;
+    }
+
+    // Preflights are answered only after the path capability has been validated, and offer
+    // no more than that exact route permits.
+    if (opaqueOrigin && req.method === "OPTIONS") {
+      req.resume();
+      const readonlyEntry =
+        restPath === "/__bridge.js" ||
+        EXT_PATH_RE.test(restPath) ||
+        classifyReadonlySubpageEntry(restPath) !== null;
+      if (readonlyEntry) {
+        respondPreflight(res, "GET, HEAD", PREFLIGHT_READONLY_HEADERS);
+      } else {
+        respondPreflight(
+          res,
+          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+          PREFLIGHT_MAIN_HEADERS,
+        );
+      }
       return true;
     }
 
@@ -1378,6 +1912,7 @@ export function createHearthProxyHandler(
           locale: sess.locale,
           scheme: sess.client.scheme || undefined,
           tokens: sess.client.tokens,
+          writeToken: sess.writeToken,
         }),
         "utf8",
       );
@@ -1406,9 +1941,31 @@ export function createHearthProxyHandler(
       return true;
     }
 
+    // Widgets and official builtin pages are redirected onto separate read-only tokens so they
+    // never hold the main Hearth session id or write capability.
+    const subpageScope = classifyReadonlySubpageEntry(restPath);
+    if (subpageScope) {
+      beginReadonlySubpage(req, res, sessions, sess, subpageScope, restPath, parsed.search);
+      return true;
+    }
+
     if (isWriteMethod(req.method) && !isWriteOriginAllowed(req)) {
       respondProxyError(res, 403, "forbidden_origin", {}, locale);
       return true;
+    }
+    if (isWriteMethod(req.method) && !isWriteTokenValid(sess.writeToken, req.headers[WRITE_TOKEN_HEADER])) {
+      respondProxyError(res, 403, "forbidden_write", {}, locale);
+      return true;
+    }
+
+    const rawContentLength = req.headers["content-length"];
+    if (typeof rawContentLength === "string") {
+      const declaredLength = Number(rawContentLength);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
+        req.resume();
+        respondProxyError(res, 413, "payload_too_large", {}, locale);
+        return true;
+      }
     }
 
     let upstreamUrl: URL;
@@ -1543,7 +2100,9 @@ export function createHearthProxyHandler(
               }
               if (lower === "access-control-allow-origin" && typeof v === "string") {
                 if (incomingOrigin && v === upstreamUrl.origin) {
-                  res.setHeader("Access-Control-Allow-Origin", incomingOrigin);
+                  if (isSameHostOrigin(incomingOrigin, req.headers.host)) {
+                    res.setHeader("Access-Control-Allow-Origin", incomingOrigin);
+                  }
                   continue;
                 }
               }
@@ -1713,7 +2272,26 @@ export function createHearthProxyHandler(
       if (req.method === "GET" || req.method === "HEAD") {
         proxyReq.end();
       } else {
-        req.pipe(proxyReq);
+        let uploaded = 0;
+        const limiter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            uploaded += chunk.length;
+            if (uploaded > MAX_REQUEST_BODY_BYTES) {
+              callback(new ProxyResponseError({ code: "proxy.payload_too_large" }));
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        limiter.on("error", () => {
+          req.unpipe(limiter);
+          limiter.unpipe(proxyReq);
+          proxyReq.destroy();
+          req.resume();
+          respondProxyError(res, 413, "payload_too_large", {}, locale);
+          done();
+        });
+        req.pipe(limiter).pipe(proxyReq);
       }
     });
 

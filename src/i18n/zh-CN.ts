@@ -56,15 +56,14 @@ export const zhCN: Record<MessageKey, string> = {
     "正式版 Hearth 是单个无依赖二进制，面向 Linux（amd64 / arm64，systemd --user），默认监听 7700 端口。你可以一键让 OpenClaw 帮你在本机或远程 Linux 主机完成安装与 MCP 接入：",
   "onboarding.installWithOpenClaw": "让 OpenClaw 帮我安装 Hearth",
   "onboarding.recheck": "我已安装，重新检测",
-  "onboarding.manualLabel": "或者在你的 Linux 主机终端执行一行命令手动安装：",
+  "onboarding.manualLabel": "或者先审阅安装脚本，再在你的 Linux 主机终端执行：",
   "onboarding.copyCmd": "复制命令",
   "onboarding.copied": "已复制",
   "onboarding.copyFailed": "复制失败",
   "onboarding.installSkillPrompt": [
-    "按这份 Skill 帮我把正式版 Hearth 装好，并接好 MCP：",
-    "Skill 地址：https://gethearth.pages.dev/skill.md",
+    "请使用本插件随包自带的 `hearth` Skill，帮我规划并安装正式版 Hearth 以及接入 MCP。",
     "",
-    "说明：如果当前机器就是 Linux 且支持 systemd --user，可以直接安装在本机（默认监听 7700 端口）；如果需要安装到局域网或 Tailscale 上的另一台 Linux 主机，请按 Skill 中的免密自愈流程引导我完成。安装完成后请告诉我 Hearth 访问地址，我回到 OpenClaw 左侧 Hearth 图标即可直接进入主屏。",
+    "说明：执行任何安装脚本、修改 SSH 配置或密钥、或注册 systemd --user 服务之前，请先展示拟执行的命令并征得我明确确认。如果目标机器是本机 Linux（默认监听 7700 端口），先说明本地安装步骤；如果是局域网或 Tailscale 上的另一台 Linux 主机，请先让我确认目标主机后再分步引导。安装完成后请告诉我 Hearth 访问地址，我回到 OpenClaw 左侧 Hearth 图标即可直接进入主屏。",
   ].join("\n"),
 
   // 错误：网关侧只输出稳定的 code + params，由界面按用户语言渲染。
@@ -98,6 +97,9 @@ export const zhCN: Record<MessageKey, string> = {
   "error.proxy.ext_proxy_error": "代理外部页面失败（{message}）",
   "error.proxy.ext_unreachable": "无法访问外部站点（{message}）",
   "error.proxy.forbidden_origin": "已拒绝跨源写请求",
+  "error.proxy.forbidden_write": "缺少或无效的 Hearth 写操作凭证",
+  "error.proxy.readonly_route_denied": "只读嵌入视图无权访问该 Hearth 路由",
+  "error.proxy.payload_too_large": "请求体大小超出代理上限",
   "error.proxy.too_large": "上游响应过大，无法改写",
   "error.proxy.busy": "正在解码的 Hearth 响应过多，请稍后重试",
   "error.proxy.slow_upstream": "Hearth 发送该响应用时过长",

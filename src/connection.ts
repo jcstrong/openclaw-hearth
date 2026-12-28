@@ -245,14 +245,25 @@ function httpGetJson(urlStr: string, timeoutMs: number): Promise<HttpJsonResult>
       (res) => {
         const chunks: Buffer[] = [];
         let total = 0;
+        let overflow = false;
         const limit = 256 * 1024;
         res.on("data", (chunk: Buffer) => {
           total += chunk.length;
-          if (total <= limit) {
-            chunks.push(chunk);
+          if (total > limit) {
+            overflow = true;
+            finish({
+              status: 0,
+              body: null,
+              failure: { code: "net.error", params: { message: "Response too large" } },
+            });
+            res.destroy();
+            req.destroy();
+            return;
           }
+          chunks.push(chunk);
         });
         res.on("end", () => {
+          if (overflow || settled) return;
           const text = Buffer.concat(chunks).toString("utf8");
           let parsedBody: Record<string, unknown> | null = null;
           try {
@@ -373,23 +384,34 @@ export async function fetchHearthExternalOrigins(
           resolve([]);
           return;
         }
+        let settled = false;
+        const finish = (origins: string[]) => {
+          if (settled) return;
+          settled = true;
+          resolve(origins);
+        };
         const chunks: Buffer[] = [];
         let total = 0;
         res.on("data", (chunk: Buffer) => {
           total += chunk.length;
-          if (total <= 4 * 1024 * 1024) {
-            chunks.push(chunk);
+          if (total > 4 * 1024 * 1024) {
+            finish([]);
+            res.destroy();
+            req.destroy();
+            return;
           }
+          chunks.push(chunk);
         });
         res.on("end", () => {
+          if (settled) return;
           try {
             const parsedJson: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-            resolve(extractExternalOriginsFromApps(parsedJson));
+            finish(extractExternalOriginsFromApps(parsedJson));
           } catch {
-            resolve([]);
+            finish([]);
           }
         });
-        res.on("error", () => resolve([]));
+        res.on("error", () => finish([]));
       },
     );
     req.on("timeout", () => {

@@ -38,6 +38,11 @@ export interface BridgeScriptOptions {
   scheme?: HostColorScheme;
   /** OpenClaw palette for the same purpose; later changes arrive by `postMessage`. */
   tokens?: Readonly<Record<string, string>>;
+  /**
+   * Non-URL write capability injected only into the main frame's closure (never placed in URLs,
+   * subpage tokens, or external embeds). Attached as `X-OpenClaw-Hearth-Write` on writes.
+   */
+  writeToken?: string;
 }
 
 /** Keeps only palette keys and values that are safe to place in a CSS custom property. */
@@ -95,6 +100,7 @@ export function renderBridgeScript(
   const hostLocalesJson = JSON.stringify(hostLocale ? [hostLocale] : []);
   const schemeJson = JSON.stringify(options.scheme === "dark" || options.scheme === "light" ? options.scheme : "");
   const tokensJson = JSON.stringify(sanitizeHostTokens(options.tokens));
+  const writeTokenJson = JSON.stringify(typeof options.writeToken === "string" ? options.writeToken : "");
 
   return `(function () {
   'use strict';
@@ -108,6 +114,8 @@ export function renderBridgeScript(
   // opaque-origin sandbox and must not (and cannot) read its parent's document.
   var HOST_SCHEME = ${schemeJson};
   var HOST_TOKENS = ${tokensJson};
+  var WRITE_TOKEN = ${writeTokenJson};
+  var WRITE_HEADER = 'X-OpenClaw-Hearth-Write';
   var TARGET_HOST = '';
   try {
     TARGET_HOST = new URL(TARGET_ORIGIN).hostname;
@@ -296,10 +304,48 @@ export function renderBridgeScript(
       if (u.origin !== SELF_ORIGIN) return false;
       if (u.pathname === BASE) return true;
       if (u.pathname.indexOf(BASE + '/') !== 0) return false;
-      return u.pathname.indexOf(BASE + '/__ext/') !== 0;
+      if (u.pathname.indexOf(BASE + '/__ext/') === 0) return false;
+      if (u.pathname.indexOf(BASE + '/w/') === 0) return false;
+      if (u.pathname.indexOf(BASE + '/apps/') === 0) return false;
+      return true;
     } catch (_) {
       return false;
     }
+  }
+
+  function isWriteMethod(method) {
+    if (typeof method !== 'string') return false;
+    var upper = method.toUpperCase();
+    return upper === 'POST' || upper === 'PUT' || upper === 'PATCH' || upper === 'DELETE';
+  }
+
+  function withWriteHeader(init, fallbackHeaders) {
+    var nextInit = {};
+    if (init && typeof init === 'object') {
+      for (var k in init) {
+        if (Object.prototype.hasOwnProperty.call(init, k)) {
+          nextInit[k] = init[k];
+        }
+      }
+    }
+    if (typeof Headers !== 'undefined') {
+      var headers = new Headers((init && init.headers) || fallbackHeaders || undefined);
+      headers.set(WRITE_HEADER, WRITE_TOKEN);
+      nextInit.headers = headers;
+      return nextInit;
+    }
+    var map = {};
+    var src = (init && init.headers) || fallbackHeaders;
+    if (src && typeof src === 'object') {
+      for (var hk in src) {
+        if (Object.prototype.hasOwnProperty.call(src, hk)) {
+          map[hk] = src[hk];
+        }
+      }
+    }
+    map[WRITE_HEADER] = WRITE_TOKEN;
+    nextInit.headers = map;
+    return nextInit;
   }
 
   var lastSessionExpiredAt = 0;
@@ -322,19 +368,27 @@ export function renderBridgeScript(
     var origFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
       var targetUrl = '';
+      var method = (init && typeof init.method === 'string') ? init.method : 'GET';
+      var reqHeaders;
       var promise;
       if (typeof input === 'string') {
         targetUrl = rewriteUrl(input);
-        promise = origFetch(targetUrl, init);
+        var strWrite = WRITE_TOKEN && targetUrl && isHearthProxyUrl(targetUrl) && isWriteMethod(method);
+        promise = origFetch(targetUrl, strWrite ? withWriteHeader(init) : init);
       } else if (input instanceof URL) {
         targetUrl = rewriteUrl(input.href);
-        promise = origFetch(targetUrl, init);
+        var urlWrite = WRITE_TOKEN && targetUrl && isHearthProxyUrl(targetUrl) && isWriteMethod(method);
+        promise = origFetch(targetUrl, urlWrite ? withWriteHeader(init) : init);
       } else if (typeof Request !== 'undefined' && input instanceof Request) {
         targetUrl = rewriteUrl(input.url);
+        method = (init && typeof init.method === 'string') ? init.method : (input.method || 'GET');
+        reqHeaders = input.headers;
+        var reqWrite = WRITE_TOKEN && targetUrl && isHearthProxyUrl(targetUrl) && isWriteMethod(method);
+        var reqInit = reqWrite ? withWriteHeader(init, reqHeaders) : init;
         if (targetUrl !== input.url) {
-          promise = origFetch(new Request(targetUrl, input), init);
+          promise = origFetch(new Request(targetUrl, input), reqInit);
         } else {
-          promise = origFetch(input, init);
+          promise = origFetch(input, reqInit);
         }
       } else {
         promise = origFetch(input, init);
@@ -375,6 +429,9 @@ export function renderBridgeScript(
         args[1] = rewriteUrl(url.href);
       }
       var finalUrl = typeof args[1] === 'string' ? args[1] : '';
+      this.__openclawHearthWrite = Boolean(
+        WRITE_TOKEN && finalUrl && isHearthProxyUrl(finalUrl) && isWriteMethod(method)
+      );
       if (finalUrl && isHearthProxyUrl(finalUrl) && !this.__openclawHearth401Bound && typeof this.addEventListener === 'function') {
         this.__openclawHearth401Bound = true;
         this.addEventListener('load', function () {
@@ -385,6 +442,17 @@ export function renderBridgeScript(
       }
       return origXhrOpen.apply(this, args);
     };
+    if (XMLHttpRequest.prototype.send) {
+      var origXhrSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function () {
+        if (this.__openclawHearthWrite && typeof this.setRequestHeader === 'function') {
+          try {
+            this.setRequestHeader(WRITE_HEADER, WRITE_TOKEN);
+          } catch (_) {}
+        }
+        return origXhrSend.apply(this, arguments);
+      };
+    }
   }
 
   // 4. Wrap DOM src/href attributes and property setters
@@ -816,6 +884,201 @@ export function renderBridgeScript(
         }
       }
       return origExecCommand.apply(document, arguments);
+    };
+  }
+})();
+`;
+}
+
+/**
+ * Generates the read-only bridge script injected into official builtin pages (`/apps/<id>/`).
+ *
+ * Deliberately carries NO session id, NO write token, NO clipboard interception, and NO
+ * prompt-handoff messaging. It only keeps root-relative `/w/`, `/apps/`, and `/api/` paths
+ * inside the page's read-only capability route and keeps sandboxed storage/theme working.
+ */
+export function renderReadonlyBridgeScript(
+  roBase: string,
+  options: Omit<BridgeScriptOptions, "writeToken"> = {},
+): string {
+  const baseJson = JSON.stringify(roBase);
+  const hostLocale = normalizeLocaleTag(options.locale);
+  const hostLocalesJson = JSON.stringify(hostLocale ? [hostLocale] : []);
+  const schemeJson = JSON.stringify(options.scheme === "dark" || options.scheme === "light" ? options.scheme : "");
+  const tokensJson = JSON.stringify(sanitizeHostTokens(options.tokens));
+
+  return `(function () {
+  'use strict';
+  if (window.__OPENCLAW_HEARTH_RO_BRIDGE__) return;
+  window.__OPENCLAW_HEARTH_RO_BRIDGE__ = true;
+
+  var RO_BASE = ${baseJson};
+  var HOST_LOCALES = ${hostLocalesJson};
+  var HOST_SCHEME = ${schemeJson};
+  var HOST_TOKENS = ${tokensJson};
+  var RO_PATH_RE = /^\\/(?:w|apps|api)\\//;
+
+  if (HOST_LOCALES.length) {
+    try {
+      var browserLocales = (navigator.languages && navigator.languages.length)
+        ? navigator.languages
+        : (navigator.language ? [navigator.language] : []);
+      var reportedLocales = HOST_LOCALES.slice();
+      for (var li = 0; li < browserLocales.length; li++) {
+        if (reportedLocales.indexOf(browserLocales[li]) === -1) {
+          reportedLocales.push(browserLocales[li]);
+        }
+      }
+      Object.freeze(reportedLocales);
+      Object.defineProperty(navigator, 'languages', {
+        configurable: true,
+        get: function () { return reportedLocales; },
+      });
+      Object.defineProperty(navigator, 'language', {
+        configurable: true,
+        get: function () { return reportedLocales[0]; },
+      });
+    } catch (_) {}
+  }
+
+  function createMemoryStorage() {
+    var map = new Map();
+    return {
+      get length() { return map.size; },
+      key: function (index) {
+        var n = Number(index);
+        if (!isFinite(n) || n < 0 || n >= map.size) return null;
+        return Array.from(map.keys())[n];
+      },
+      getItem: function (key) {
+        var k = String(key);
+        return map.has(k) ? map.get(k) : null;
+      },
+      setItem: function (key, value) { map.set(String(key), String(value)); },
+      removeItem: function (key) { map.delete(String(key)); },
+      clear: function () { map.clear(); },
+    };
+  }
+  function installStorageShim(name) {
+    var native;
+    try { native = window[name]; } catch (_) { native = undefined; }
+    if (native !== undefined && native !== null) return;
+    var storage = createMemoryStorage();
+    try {
+      Object.defineProperty(window, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () { return storage; },
+      });
+    } catch (_) {}
+  }
+  try {
+    installStorageShim('localStorage');
+    installStorageShim('sessionStorage');
+  } catch (_) {}
+
+  function rewrite(raw) {
+    if (typeof raw !== 'string') return raw;
+    if (!raw || raw.charAt(0) === '#') return raw;
+    if (raw === RO_BASE || raw.indexOf(RO_BASE + '/') === 0) return raw;
+    if (raw.charAt(0) === '/' && raw.charAt(1) !== '/' && RO_PATH_RE.test(raw)) {
+      return RO_BASE + raw;
+    }
+    return raw;
+  }
+
+  if (typeof window.fetch === 'function') {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      if (typeof input === 'string') return origFetch(rewrite(input), init);
+      if (input instanceof URL) return origFetch(rewrite(input.href), init);
+      if (typeof Request !== 'undefined' && input instanceof Request) {
+        var next = rewrite(input.url);
+        if (next !== input.url) return origFetch(new Request(next, input), init);
+      }
+      return origFetch(input, init);
+    };
+  }
+
+  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      var args = Array.prototype.slice.call(arguments);
+      if (typeof url === 'string') args[1] = rewrite(url);
+      else if (url instanceof URL) args[1] = rewrite(url.href);
+      return origOpen.apply(this, args);
+    };
+  }
+
+  var URL_TAGS = { IMG: 1, SCRIPT: 1, LINK: 1, A: 1 };
+  if (typeof Element !== 'undefined' && Element.prototype && Element.prototype.setAttribute) {
+    var origSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, value) {
+      if (typeof name === 'string' && typeof value === 'string') {
+        var lower = name.toLowerCase();
+        if ((lower === 'src' || lower === 'href') && URL_TAGS[this.tagName]) {
+          value = rewrite(value);
+        }
+      }
+      return origSetAttribute.call(this, name, value);
+    };
+  }
+
+  function patchUrlProp(ctor, prop) {
+    if (!ctor || !ctor.prototype) return;
+    var desc = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
+    if (!desc || !desc.set || !desc.configurable) return;
+    Object.defineProperty(ctor.prototype, prop, {
+      configurable: true,
+      enumerable: desc.enumerable,
+      get: desc.get,
+      set: function (value) {
+        desc.set.call(this, typeof value === 'string' ? rewrite(value) : value);
+      },
+    });
+  }
+  patchUrlProp(typeof HTMLAnchorElement !== 'undefined' ? HTMLAnchorElement : null, 'href');
+  patchUrlProp(typeof HTMLLinkElement !== 'undefined' ? HTMLLinkElement : null, 'href');
+  patchUrlProp(typeof HTMLScriptElement !== 'undefined' ? HTMLScriptElement : null, 'src');
+  patchUrlProp(typeof HTMLImageElement !== 'undefined' ? HTMLImageElement : null, 'src');
+
+  if (HOST_SCHEME && HOST_TOKENS && typeof document !== 'undefined' && document.createElement) {
+    var lines = [];
+    for (var key in HOST_TOKENS) {
+      if (!Object.prototype.hasOwnProperty.call(HOST_TOKENS, key)) continue;
+      var val = HOST_TOKENS[key];
+      if (!val || typeof val !== 'string' || /[;{}]/.test(val)) continue;
+      lines.push('--' + key + ':' + val + ' !important;');
+    }
+    if (lines.length) {
+      var selector = ':root:not([data-mode]),:root[data-mode="' + HOST_SCHEME + '"]';
+      var styleEl = document.getElementById && document.getElementById('__openclaw_hearth_host_palette__');
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = '__openclaw_hearth_host_palette__';
+        var target = document.head || document.documentElement;
+        if (target && target.appendChild) target.appendChild(styleEl);
+      }
+      if (styleEl) styleEl.textContent = selector + '{' + lines.join('') + '}';
+    }
+  }
+
+  if (HOST_SCHEME && typeof window.matchMedia === 'function') {
+    var origMatchMedia = window.matchMedia.bind(window);
+    var SCHEME_RE = /^\\s*\\(\\s*prefers-color-scheme\\s*:\\s*(dark|light)\\s*\\)\\s*$/i;
+    window.matchMedia = function (query) {
+      var m = typeof query === 'string' ? SCHEME_RE.exec(query) : null;
+      if (!m) return origMatchMedia(query);
+      return {
+        media: query,
+        matches: m[1].toLowerCase() === HOST_SCHEME,
+        onchange: null,
+        addEventListener: function () {},
+        removeEventListener: function () {},
+        addListener: function () {},
+        removeListener: function () {},
+        dispatchEvent: function () { return true; },
+      };
     };
   }
 })();

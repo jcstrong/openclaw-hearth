@@ -1,1 +1,0 @@
-SyntaxError: await is only valid in async functions and the top level bodies of modules at node:internal/vm:203

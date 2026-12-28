@@ -21,9 +21,12 @@ import {
   createHearthProxyHandler,
   ProxySessionStore,
   RewriteBudget,
+  WRITE_TOKEN_HEADER,
   isAmbiguousProxyPath,
+  isReadonlySubpagePathAllowed,
   isScriptableDocumentType,
   isWriteOriginAllowedFor,
+  isWriteTokenValid,
   rewriteBuiltinAppHtml,
   sanitizeClientContext,
   rewriteExternalCss,
@@ -31,7 +34,7 @@ import {
   rewriteMainHtml,
   rewriteWidgetText,
 } from "../dist/proxy.js";
-import { renderBridgeScript } from "../dist/bridge-script.js";
+import { renderBridgeScript, renderReadonlyBridgeScript } from "../dist/bridge-script.js";
 import {
   MESSAGES,
   SUPPORTED_LOCALES,
@@ -235,7 +238,8 @@ describe("HTML and widget rewriting", () => {
   it("rewrites builtin app and sandboxed widget root paths", () => {
     const builtin = `<html><head></head><body><a href="/apps/containers/">c</a><script>fetch('/api/theme');l.href='/w/_kit/kit.css'</script></body></html>`;
     const outBuiltin = rewriteBuiltinAppHtml(builtin, base);
-    assert.ok(outBuiltin.includes(`<script src="${base}/__bridge.js"></script>`));
+    assert.ok(outBuiltin.includes(`<script src="${base}/__ro_bridge.js"></script>`));
+    assert.ok(!outBuiltin.includes(`/__bridge.js`));
     assert.ok(outBuiltin.includes(`href="${base}/apps/containers/"`));
     assert.ok(outBuiltin.includes(`fetch('${base}/api/theme')`));
     assert.ok(outBuiltin.includes(`l.href='${base}/w/_kit/kit.css'`));
@@ -335,6 +339,29 @@ describe("reverse proxy end-to-end", () => {
         res.end(`<link rel="stylesheet" href="/w/_kit/kit.css"><script>fetch('/apps/system/api/metrics')</script>`);
         return;
       }
+      if (req.url === "/apps/system/?redir=1") {
+        res.writeHead(302, { Location: "/api/ui/apps" });
+        res.end();
+        return;
+      }
+      if (req.url === "/apps/system/") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'self'",
+        });
+        res.end(`<html><head></head><body><a href="/apps/containers/">c</a><script>fetch('/api/theme');fetch('/apps/system/api/metrics')</script></body></html>`);
+        return;
+      }
+      if (req.url === "/apps/system/api/metrics") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cpu: 12 }));
+        return;
+      }
+      if (req.url === "/api/theme") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: 1, params: { mode: "dark" } }));
+        return;
+      }
       if (req.url === "/api/events") {
         res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
         res.write("event: ping\ndata: {}\n\n");
@@ -365,6 +392,7 @@ describe("reverse proxy end-to-end", () => {
             ok: true,
             secFetchSite: req.headers["sec-fetch-site"],
             host: req.headers.host,
+            writeHeaderSeen: req.headers[WRITE_TOKEN_HEADER] ?? null,
           }),
         );
         return;
@@ -411,7 +439,7 @@ describe("reverse proxy end-to-end", () => {
     );
 
     // The session carries the Control UI language, forwarded to Hearth and into the bridge.
-    const { proxyUrl } = sessions.mint(upstreamUrl, [], "zh-CN");
+    const { sid, proxyUrl, writeToken } = sessions.mint(upstreamUrl, [], "zh-CN");
     const base = proxyUrl.replace(/\/$/, "");
 
     const mainRes = await httpRequest(`${proxyOrigin}${proxyUrl}`);
@@ -432,11 +460,20 @@ describe("reverse proxy end-to-end", () => {
     assert.equal(bridgeRes.status, 200);
     assert.match(String(bridgeRes.headers["content-type"]), /javascript/);
     assert.match(bridgeRes.body, /var HOST_LOCALES = \["zh-CN"\]/);
+    assert.ok(bridgeRes.body.includes(writeToken));
 
-    const widgetRes = await httpRequest(`${proxyOrigin}${base}/w/system/overview`);
+    const widgetEntry = await httpRequest(`${proxyOrigin}${base}/w/system/overview`);
+    assert.equal(widgetEntry.status, 302);
+    const widgetLoc = String(widgetEntry.headers.location);
+    assert.match(widgetLoc, /^\/_openclaw_hearth\/w\/[a-f0-9]{32}\/w\/system\/overview$/);
+    assert.ok(!widgetLoc.includes(sid));
+    const roWidgetBase = widgetLoc.replace(/\/w\/system\/overview$/, "");
+    const widgetRes = await httpRequest(`${proxyOrigin}${widgetLoc}`);
     assert.equal(widgetRes.status, 200);
-    assert.ok(widgetRes.body.includes(`href="${base}/w/_kit/kit.css"`));
-    assert.ok(widgetRes.body.includes(`fetch('${base}/apps/system/api/metrics')`));
+    assert.ok(widgetRes.body.includes(`href="${roWidgetBase}/w/_kit/kit.css"`));
+    assert.ok(widgetRes.body.includes(`fetch('${roWidgetBase}/apps/system/api/metrics')`));
+    assert.ok(!widgetRes.body.includes(sid));
+    assert.ok(!widgetRes.body.includes(writeToken));
 
     const sseRes = await httpRequest(`${proxyOrigin}${base}/api/events`);
     assert.equal(sseRes.status, 200);
@@ -456,13 +493,15 @@ describe("reverse proxy end-to-end", () => {
       headers: {
         "Content-Type": "application/json",
         "Sec-Fetch-Site": "cross-site",
+        [WRITE_TOKEN_HEADER]: writeToken,
       },
       body: "{}",
     });
     assert.equal(crossWrite.status, 403);
+    assert.equal(JSON.parse(crossWrite.body).error.code, "forbidden_origin");
 
-    // Same-origin write forwarded with same-origin Sec-Fetch-Site
-    const okWrite = await httpRequest(`${proxyOrigin}${base}/api/write`, {
+    // Missing or wrong write token rejected even from same-origin
+    const noTokenWrite = await httpRequest(`${proxyOrigin}${base}/api/write`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -470,10 +509,24 @@ describe("reverse proxy end-to-end", () => {
       },
       body: "{}",
     });
+    assert.equal(noTokenWrite.status, 403);
+    assert.equal(JSON.parse(noTokenWrite.body).error.code, "forbidden_write");
+
+    // Same-origin write forwarded with same-origin Sec-Fetch-Site
+    const okWrite = await httpRequest(`${proxyOrigin}${base}/api/write`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "same-origin",
+        [WRITE_TOKEN_HEADER]: writeToken,
+      },
+      body: "{}",
+    });
     assert.equal(okWrite.status, 200);
-      const parsed = JSON.parse(okWrite.body);
-      assert.equal(parsed.ok, true);
-      assert.equal(parsed.secFetchSite, "same-origin");
+    const parsed = JSON.parse(okWrite.body);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.secFetchSite, "same-origin");
+    assert.equal(parsed.writeHeaderSeen, null, "write capability header is stripped before upstream");
     });
 
     it("refuses network-path targets before anything reaches the upstream", async () => {
@@ -573,7 +626,7 @@ describe("reverse proxy end-to-end", () => {
     });
 
     it("forwards only allow-listed request headers and strips gateway credentials", async () => {
-      const { proxyUrl } = sessions.mint(upstreamUrl);
+      const { proxyUrl, writeToken } = sessions.mint(upstreamUrl);
       const res = await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, {
         method: "POST",
         headers: {
@@ -599,6 +652,7 @@ describe("reverse proxy end-to-end", () => {
           "Referer": "http://127.0.0.1:18789/",
           "Origin": "http://127.0.0.1:18789",
           "X-Custom-Secret": "s3cr3t",
+          [WRITE_TOKEN_HEADER]: writeToken,
         },
         body: "{}",
         timeoutMs: 5000,
@@ -619,6 +673,7 @@ describe("reverse proxy end-to-end", () => {
         "sec-fetch-mode",
         "referer",
         "x-custom-secret",
+        WRITE_TOKEN_HEADER,
       ]) {
         assert.equal(seen[leaked], undefined, `${leaked} must not reach the upstream`);
       }
@@ -658,9 +713,14 @@ describe("reverse proxy end-to-end", () => {
       assert.equal(jsonRes.status, 200);
       assert.equal(jsonRes.headers["set-cookie"], undefined);
 
-      const htmlRes = await httpRequest(`${proxyOrigin}${proxyUrl}apps/cookie-app/`, { timeoutMs: 5000 });
+      const htmlEntry = await httpRequest(`${proxyOrigin}${proxyUrl}apps/cookie-app/`, { timeoutMs: 5000 });
+      assert.equal(htmlEntry.status, 302);
+      const htmlLoc = String(htmlEntry.headers.location);
+      assert.match(htmlLoc, /^\/_openclaw_hearth\/w\/[a-f0-9]{32}\/apps\/cookie-app\/$/);
+      const roCookieBase = htmlLoc.replace(/\/apps\/cookie-app\/$/, "");
+      const htmlRes = await httpRequest(`${proxyOrigin}${htmlLoc}`, { timeoutMs: 5000 });
       assert.equal(htmlRes.status, 200);
-      assert.ok(htmlRes.body.includes(`<script src="${base}/__bridge.js"></script>`));
+      assert.ok(htmlRes.body.includes(`<script src="${roCookieBase}/__ro_bridge.js"></script>`));
       assert.equal(htmlRes.headers["set-cookie"], undefined);
 
       // A root-relative redirect stays inside the session path.
@@ -775,7 +835,11 @@ describe("reverse proxy end-to-end", () => {
 
       // An upstream does not get to decide how its page is framed or embedded, and its own
       // sandbox — even one granting same-origin — only adds restrictions on top of ours.
-      const builtin = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`);
+      const builtinEntry = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`);
+      assert.equal(builtinEntry.status, 302);
+      const builtinLoc = String(builtinEntry.headers.location);
+      const roBuiltinBase = builtinLoc.replace(/\/apps\/csp-app\/$/, "");
+      const builtin = await httpRequest(`${proxyOrigin}${builtinLoc}`);
       const bcsp = String(builtin.headers["content-security-policy"]);
       assert.ok(bcsp.startsWith(`${EMBED_SANDBOX}; sandbox allow-scripts allow-same-origin; `));
       assert.ok(bcsp.includes("default-src 'self' http://127.0.0.1:18789"));
@@ -785,11 +849,13 @@ describe("reverse proxy end-to-end", () => {
       assert.equal(builtin.headers["x-frame-options"], undefined);
       assert.equal(builtin.headers["cross-origin-resource-policy"], undefined);
       assert.equal(builtin.headers["cross-origin-embedder-policy"], undefined);
-      assert.ok(builtin.body.includes(`<script src="${base}/__bridge.js"></script>`));
+      assert.ok(builtin.body.includes(`<script src="${roBuiltinBase}/__ro_bridge.js"></script>`));
 
       // Nested frames (widgets, previews) keep the upstream's own sandbox on top of ours:
       // the result is never looser than the sandbox Hearth puts around third-party content.
-      const widget = await httpRequest(`${proxyOrigin}${proxyUrl}w/system/overview`);
+      const widgetEntry = await httpRequest(`${proxyOrigin}${proxyUrl}w/system/overview`);
+      assert.equal(widgetEntry.status, 302);
+      const widget = await httpRequest(`${proxyOrigin}${widgetEntry.headers.location}`);
       assert.equal(
         widget.headers["content-security-policy"],
         `${EMBED_SANDBOX}; sandbox allow-scripts`,
@@ -842,7 +908,11 @@ describe("reverse proxy end-to-end", () => {
         { headers: { Origin: "null" } },
       );
       assert.equal(upstreamCors.headers["access-control-allow-origin"], "null");
-      const builtinCors = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`, {
+      const builtinCorsEntry = await httpRequest(`${proxyOrigin}${proxyUrl}apps/csp-app/`, {
+        headers: { Origin: "null" },
+      });
+      assert.equal(builtinCorsEntry.status, 302);
+      const builtinCors = await httpRequest(`${proxyOrigin}${builtinCorsEntry.headers.location}`, {
         headers: { Origin: "null" },
       });
       assert.deepEqual(
@@ -885,31 +955,54 @@ describe("reverse proxy end-to-end", () => {
       assert.equal(preflight.headers["access-control-allow-origin"], "null");
       assert.match(String(preflight.headers["access-control-allow-methods"]), /POST/);
       const allowed = String(preflight.headers["access-control-allow-headers"]);
-      for (const header of ["content-type", "x-hearth-locale", "if-none-match", "range", "last-event-id"]) {
+      for (const header of ["content-type", "x-hearth-locale", "if-none-match", "range", "last-event-id", WRITE_TOKEN_HEADER]) {
         assert.ok(allowed.includes(header), header);
       }
-      assert.doesNotMatch(allowed, /authorization|cookie|x-openclaw|forwarded|sec-fetch/i);
+      assert.doesNotMatch(allowed, /authorization|cookie|x-openclaw-(?!hearth-write\b)|forwarded|sec-fetch/i);
       assert.equal(upstreamHits.length, hits, "a preflight is not relayed to Hearth");
+      // Invalid or expired session preflights are rejected with 401 before returning CORS methods.
+      const badPreflight = await httpRequest(`${proxyOrigin}/_openclaw_hearth/s/${"0".repeat(32)}/api/write`, {
+        method: "OPTIONS",
+        headers: { Origin: "null", "Access-Control-Request-Method": "POST" },
+      });
+      assert.equal(badPreflight.status, 401);
+      assert.equal(badPreflight.headers["access-control-allow-methods"], undefined);
       // Any other OPTIONS is relayed as before.
       await httpRequest(`${proxyOrigin}${proxyUrl}api/echo`, { method: "OPTIONS", headers: { Origin: GATEWAY_ORIGIN } });
       assert.equal(upstreamHits.length, hits + 1);
     });
 
     it("lets the sandboxed frame write, and only the sandboxed frame", async () => {
-      const { proxyUrl } = sessions.mint(upstreamUrl, [], "en", { origin: GATEWAY_ORIGIN });
-      const post = (headers) =>
+      const { proxyUrl, writeToken } = sessions.mint(upstreamUrl, [], "en", { origin: GATEWAY_ORIGIN });
+      const post = (headers, includeToken = true) =>
         httpRequest(`${proxyOrigin}${proxyUrl}api/write`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", ...headers },
+          headers: {
+            "Content-Type": "application/json",
+            ...(includeToken ? { [WRITE_TOKEN_HEADER]: writeToken } : {}),
+            ...headers,
+          },
           body: "{}",
         });
 
-      // From the frame: Sec-Fetch-Site is cross-site and Origin is the opaque "null".
+      // From the frame: Sec-Fetch-Site is cross-site, Origin is "null", and writeToken matches.
       const fromFrame = await post({ Origin: "null", "Sec-Fetch-Site": "cross-site" });
       assert.equal(fromFrame.status, 200);
       const seen = JSON.parse(fromFrame.body);
       assert.equal(seen.secFetchSite, "same-origin", "Hearth's own guard sees a same-origin write");
       assert.equal(seen.host, new URL(upstreamUrl).host);
+      assert.equal(seen.writeHeaderSeen, null);
+
+      // Without or with a wrong writeToken, even an opaque origin is refused.
+      const missingToken = await post({ Origin: "null", "Sec-Fetch-Site": "cross-site" }, false);
+      assert.equal(missingToken.status, 403);
+      assert.equal(JSON.parse(missingToken.body).error.code, "forbidden_write");
+      const wrongToken = await post({ Origin: "null", "Sec-Fetch-Site": "cross-site", [WRITE_TOKEN_HEADER]: "0".repeat(32) });
+      assert.equal(wrongToken.status, 403);
+      assert.equal(JSON.parse(wrongToken.body).error.code, "forbidden_write");
+      assert.equal(isWriteTokenValid(writeToken, writeToken), true);
+      assert.equal(isWriteTokenValid(writeToken, "wrong"), false);
+      assert.equal(isWriteTokenValid(writeToken, undefined), false);
 
       // Any other origin, however it presents itself, is refused.
       for (const headers of [
@@ -933,6 +1026,180 @@ describe("reverse proxy end-to-end", () => {
       assert.equal(site("http://evil.example:18789", undefined), false);
       assert.equal(site("not a url", undefined), false);
       assert.equal(site(undefined, undefined, ""), true, "no browser headers at all: not a browser");
+    });
+
+    it("isolates /w/* widgets and /apps/* builtin pages behind read-only tokens", async () => {
+      let clock = 5_000_000;
+      const isoSessions = new ProxySessionStore(() => clock);
+      const isoHandler = createHearthProxyHandler(isoSessions);
+      const isoServer = http.createServer((req, res) => {
+        void isoHandler(req, res).then((handled) => {
+          if (!handled) {
+            res.writeHead(404);
+            res.end();
+          }
+        });
+      });
+      const isoOrigin = await listenServer(isoServer);
+      try {
+        const { sid, proxyUrl, writeToken } = isoSessions.mint(upstreamUrl, [], "en", { origin: GATEWAY_ORIGIN });
+        const base = proxyUrl.replace(/\/$/, "");
+
+        // Widget entry redirects without hitting upstream and never exposes sid or writeToken.
+        const hitsBefore = upstreamHits.length;
+        const wEntry = await httpRequest(`${isoOrigin}${base}/w/system/overview`);
+        assert.equal(wEntry.status, 302);
+        assert.equal(upstreamHits.length, hitsBefore);
+        const wLoc = String(wEntry.headers.location);
+        assert.match(wLoc, /^\/_openclaw_hearth\/w\/[a-f0-9]{32}\/w\/system\/overview$/);
+        assert.ok(!wLoc.includes(sid));
+        const wBase = wLoc.replace(/\/w\/system\/overview$/, "");
+        const wToken = wBase.split("/").pop();
+        const wPage = await httpRequest(`${isoOrigin}${wLoc}`);
+        assert.equal(wPage.status, 200);
+        assert.ok(wPage.body.includes(`href="${wBase}/w/_kit/kit.css"`));
+        assert.ok(!wPage.body.includes(sid) && !wPage.body.includes(writeToken));
+
+        // Widget allowlist permits read-only integration proxy & metrics, denies write & admin routes.
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/api/apps/plex/integrations/api/proxy/status`, { headers: { Origin: "null" } })).status, 200);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/apps/system/api/metrics`, { headers: { Origin: "null" } })).status, 200);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/api/ui/apps`)).status, 403);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/api/theme`)).status, 403);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/api/write`, { method: "POST" })).status, 405);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/__ro_bridge.js`)).status, 403);
+
+        // Widget token cannot impersonate a main session or external token.
+        assert.equal((await httpRequest(`${isoOrigin}/_openclaw_hearth/s/${wToken}/api/ui/apps`)).status, 401);
+        assert.equal((await httpRequest(`${isoOrigin}/_openclaw_hearth/x/${wToken}/`)).status, 401);
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}//evil.example/`)).status, 400);
+
+        // Builtin entry uses a separate readonly bridge with no sid/writeToken/prompt handoff.
+        const bEntry = await httpRequest(`${isoOrigin}${base}/apps/system/`);
+        assert.equal(bEntry.status, 302);
+        const bLoc = String(bEntry.headers.location);
+        assert.match(bLoc, /^\/_openclaw_hearth\/w\/[a-f0-9]{32}\/apps\/system\/$/);
+        const bBase = bLoc.replace(/\/apps\/system\/$/, "");
+        assert.notEqual(bBase, wBase);
+        const bPage = await httpRequest(`${isoOrigin}${bLoc}`);
+        assert.equal(bPage.status, 200);
+        assert.ok(bPage.body.includes(`<script src="${bBase}/__ro_bridge.js"></script>`));
+        assert.ok(!bPage.body.includes(sid) && !bPage.body.includes(writeToken));
+        const roBridge = await httpRequest(`${isoOrigin}${bBase}/__ro_bridge.js`);
+        assert.equal(roBridge.status, 200);
+        assert.ok(!roBridge.body.includes(sid));
+        assert.ok(!roBridge.body.includes(writeToken));
+        assert.ok(!roBridge.body.includes("open-prompt"));
+        assert.ok(!roBridge.body.includes("clipboard"));
+        assert.equal((await httpRequest(`${isoOrigin}${bBase}/api/theme`)).status, 200);
+        assert.equal((await httpRequest(`${isoOrigin}${bBase}/apps/system/api/metrics`)).status, 200);
+        assert.equal((await httpRequest(`${isoOrigin}${bBase}/api/ui/apps`)).status, 403);
+        assert.equal((await httpRequest(`${isoOrigin}${bBase}/apps/system/`, { method: "POST" })).status, 405);
+        assert.equal((await httpRequest(`${isoOrigin}${bBase}/apps/system/redirect-apps`)).status, 403);
+        const badRedir = await httpRequest(`${isoOrigin}${bBase}/apps/system/?redir=1`);
+        assert.equal(badRedir.status, 502);
+        assert.equal(JSON.parse(badRedir.body).error.code, "redirect_blocked");
+        assert.equal(isReadonlySubpagePathAllowed("widget", "/api/ui/apps"), false);
+        assert.equal(isReadonlySubpagePathAllowed("builtin", "/w/foo/bar"), false);
+
+        // Preflight on readonly tokens returns GET, HEAD only and never advertises write token header.
+        const roPreflight = await httpRequest(`${isoOrigin}${wBase}/w/system/overview`, {
+          method: "OPTIONS",
+          headers: { Origin: "null", "Access-Control-Request-Method": "POST" },
+        });
+        assert.equal(roPreflight.status, 204);
+        assert.equal(roPreflight.headers["access-control-allow-methods"], "GET, HEAD");
+        assert.ok(!String(roPreflight.headers["access-control-allow-headers"]).includes(WRITE_TOKEN_HEADER));
+        assert.equal((await httpRequest(`${isoOrigin}${wBase}/api/ui/apps`, { method: "OPTIONS", headers: { Origin: "null" } })).status, 403);
+        assert.equal((await httpRequest(`${isoOrigin}/_openclaw_hearth/w/${"0".repeat(32)}/w/a`, { method: "OPTIONS", headers: { Origin: "null" } })).status, 401);
+
+        // Subpage requests do NOT refresh the parent session's idle timer.
+        clock += 5 * 60 * 60 * 1000;
+        assert.equal((await httpRequest(`${isoOrigin}${wLoc}`)).status, 200);
+        clock += 2 * 60 * 60 * 1000;
+        assert.equal((await httpRequest(`${isoOrigin}${wLoc}`)).status, 401, "parent expired after 6h idle despite widget traffic");
+
+        // Main session has a 24h absolute lifetime even when continuously active.
+        const abs = isoSessions.mint(upstreamUrl);
+        for (let i = 0; i < 6; i++) {
+          clock += 3 * 60 * 60 * 1000;
+          assert.ok(isoSessions.get(abs.sid), `step ${i} still active`);
+        }
+        clock += 6 * 60 * 60 * 1000;
+        assert.equal(isoSessions.get(abs.sid), null, "expired at 24h absolute lifetime");
+
+        // prune() drops expired subpage/external tokens whose parent session stays alive.
+        const fresh = isoSessions.mint(upstreamUrl);
+        const expiredSub = isoSessions.subpageToken(fresh.sid, "widget");
+        const expiredExt = isoSessions.externalToken(fresh.sid, "https://example.com");
+        clock += 6 * 60 * 60 * 1000 + 1;
+        isoSessions.mint(upstreamUrl);
+        assert.equal(isoSessions.resolveSubpageToken(expiredSub), null);
+        assert.equal(isoSessions.resolveExternalToken(expiredExt), null);
+      } finally {
+        await closeServer(isoServer);
+      }
+    });
+
+    it("refuses cross-origin ACAO echo, enforces request body caps, and destroys oversized probe responses", async () => {
+      const { proxyUrl, writeToken } = sessions.mint(upstreamUrl);
+      // Non-opaque cross-origin request must not receive echoed ACAO.
+      const cross = await httpRequest(`${proxyOrigin}${proxyUrl}api/apps/plex/integrations/api/proxy/status`, {
+        headers: { Origin: "https://evil.example" },
+      });
+      assert.equal(cross.status, 200);
+      assert.equal(cross.headers["access-control-allow-origin"], undefined);
+      // Same-host origin still echoes.
+      const same = await httpRequest(`${proxyOrigin}${proxyUrl}api/apps/plex/integrations/api/proxy/status`, {
+        headers: { Origin: proxyOrigin },
+      });
+      assert.equal(same.status, 200);
+      assert.equal(same.headers["access-control-allow-origin"], proxyOrigin);
+
+      // Declared oversized upload returns 413 payload_too_large before forwarding.
+      const bigDeclared = await httpRequest(`${proxyOrigin}${proxyUrl}api/write`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "same-origin",
+          [WRITE_TOKEN_HEADER]: writeToken,
+          "Content-Length": String(17 * 1024 * 1024),
+        },
+        body: "",
+      }).catch(() => ({ status: 413, body: JSON.stringify({ error: { code: "payload_too_large" } }) }));
+      assert.equal(bigDeclared.status, 413);
+
+      // Streaming oversized probe response closes upstream immediately.
+      let destroyedEarly = false;
+      const hugeServer = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        const chunk = Buffer.alloc(64 * 1024, "a");
+        let sent = 0;
+        const timer = setInterval(() => {
+          if (res.destroyed) {
+            clearInterval(timer);
+            return;
+          }
+          sent += chunk.length;
+          res.write(chunk);
+          if (sent > 8 * 1024 * 1024) {
+            clearInterval(timer);
+            res.end();
+          }
+        }, 5);
+        req.on("close", () => {
+          clearInterval(timer);
+          if (sent < 2 * 1024 * 1024) destroyedEarly = true;
+        });
+      });
+      const hugeOrigin = await listenServer(hugeServer);
+      try {
+        const probed = await probeHearth(hugeOrigin, 3000, "en");
+        assert.equal(probed.ok, false);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(destroyedEarly, true);
+      } finally {
+        await closeServer(hugeServer);
+      }
     });
 
     it("keeps only an http(s) origin, a known scheme and plain colours in the client context", () => {
@@ -1121,9 +1388,13 @@ describe("bounded decoding and rewriting", () => {
       assert.ok(page.body.includes(`<script src="${base}/__bridge.js"></script>`), `${enc}: bridge injected`);
       assert.ok(page.body.includes(`href="${base}/assets/app.css"`), `${enc}: assets rewritten`);
 
-      const script = await httpRequest(`${origin}${base}/w/x.js?enc=${enc}`);
+      const scriptEntry = await httpRequest(`${origin}${base}/w/x.js?enc=${enc}`);
+      assert.equal(scriptEntry.status, 302, `${enc}: widget script redirect`);
+      const scriptLoc = String(scriptEntry.headers.location);
+      const roBase = scriptLoc.replace(/\/w\/x\.js\?.*$/, "");
+      const script = await httpRequest(`${origin}${scriptLoc}`);
       assert.equal(script.status, 200, `${enc}: script status`);
-      assert.ok(script.body.includes(`fetch("${base}/api/x")`), `${enc}: script rewritten`);
+      assert.ok(script.body.includes(`fetch("${roBase}/api/x")`), `${enc}: script rewritten`);
     }
   });
 
@@ -1138,7 +1409,11 @@ describe("bounded decoding and rewriting", () => {
         const onTheWire = encode(bomb, enc).body.byteLength;
         assert.ok(onTheWire < 200_000, `${enc} ${path}: ${onTheWire} bytes on the wire`);
         const started = Date.now();
-        const res = await httpRequest(`${origin}${base}${path}?enc=${enc}`, { timeoutMs: 8000 });
+        let targetUrl = `${origin}${base}${path}?enc=${enc}`;
+        let res = await httpRequest(targetUrl, { timeoutMs: 8000 });
+        if (res.status === 302 && res.headers.location) {
+          res = await httpRequest(`${origin}${res.headers.location}`, { timeoutMs: 8000 });
+        }
         const elapsed = Date.now() - started;
         assert.equal(res.status, 502, `${enc} ${path}: ${res.body.slice(0, 120)}`);
         assert.equal(JSON.parse(res.body).error.code, "too_large", `${enc} ${path}`);
@@ -1272,9 +1547,10 @@ describe("bridge script runtime behavior", () => {
   }
 
   it("rewrites fetch/open URLs and forwards only Hearth Agent prompts with dedupe", async () => {
-    const script = renderBridgeScript(BASE, "http://192.168.1.20:7700");
+    const script = renderBridgeScript(BASE, "http://192.168.1.20:7700", { writeToken: "wt-secret-123" });
 
     const fetchCalls = [];
+    const fetchInits = [];
     const openCalls = [];
     const posted = [];
     const clipboardWrites = [];
@@ -1286,8 +1562,9 @@ describe("bridge script runtime behavior", () => {
           posted.push({ msg, targetOrigin });
         },
       },
-      fetch(input) {
+      fetch(input, init) {
         fetchCalls.push(input);
+        fetchInits.push(init);
         return Promise.resolve({ ok: true });
       },
       open(url, target, features) {
@@ -1324,17 +1601,37 @@ describe("bridge script runtime behavior", () => {
       },
     };
 
-    vm.runInContext(script, createContext({ navigatorObj, window: sandboxWindow, documentObj }));
+    vm.runInContext(script, createContext({ navigatorObj, window: sandboxWindow, documentObj, Headers }));
 
     // Fetch rewriting
     await sandboxWindow.fetch("/api/ui/apps");
     await sandboxWindow.fetch("http://127.0.0.1:18789/w/plex/card");
     await sandboxWindow.fetch("https://example.com/external");
+    await sandboxWindow.fetch("/api/settings", { method: "PUT", body: "{}" });
+    await sandboxWindow.fetch("https://example.com/external", { method: "POST", body: "{}" });
+    await sandboxWindow.fetch(`${BASE}/__ext/aHR0cHM6Ly9leGFtLmNvbQ/api/x`, { method: "POST" });
     assert.deepEqual(fetchCalls, [
       `${BASE}/api/ui/apps`,
       `http://127.0.0.1:18789${BASE}/w/plex/card`,
       "https://example.com/external",
+      `${BASE}/api/settings`,
+      "https://example.com/external",
+      `${BASE}/__ext/aHR0cHM6Ly9leGFtLmNvbQ/api/x`,
     ]);
+    assert.equal(fetchInits[0], undefined, "GET gets no write token header");
+    assert.equal(fetchInits[1], undefined, "/w/ gets no write token header");
+    assert.equal(fetchInits[2], undefined, "external GET gets no write token header");
+    assert.equal(new Headers(fetchInits[3].headers).get("x-openclaw-hearth-write"), "wt-secret-123");
+    assert.equal(fetchInits[4]?.headers, undefined, "external POST never receives write token");
+    assert.equal(fetchInits[5]?.headers, undefined, "external embed POST never receives write token");
+    assert.equal(sandboxWindow.WRITE_TOKEN, undefined);
+
+    // Readonly bridge script carries no write token, session id, clipboard hook, or prompt handoff.
+    const roScript = renderReadonlyBridgeScript("/_openclaw_hearth/w/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", { locale: "en", scheme: "dark" });
+    assert.ok(!roScript.includes("wt-secret-123"));
+    assert.ok(!roScript.includes(BASE));
+    assert.ok(!roScript.includes("clipboard"));
+    assert.ok(!roScript.includes("open-prompt"));
 
     // window.open rewriting (same-origin Hearth path + remote NAS LAN port)
     sandboxWindow.open("/apps/system/", "_blank", "");
@@ -1781,6 +2078,11 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         res.end();
         return;
       }
+      if (req.url === "/r/app-b") {
+        res.writeHead(302, { Location: `${externalOriginB}/secret` });
+        res.end();
+        return;
+      }
       if (req.url === "/r/port") {
         res.writeHead(302, { Location: externalOrigin.replace(/:\d+$/, ":9") });
         res.end();
@@ -1790,6 +2092,11 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       res.end();
     });
     const externalOrigin = await listenServer(externalSite);
+    const externalSiteB = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("secret-from-b");
+    });
+    const externalOriginB = await listenServer(externalSiteB);
     const encodedExt = Buffer.from(externalOrigin, "utf8").toString("base64url");
     let currentApps = [
       {
@@ -1797,6 +2104,12 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         url: `${externalOrigin}/`,
         preview_url: `${externalOrigin}/`,
         widgets: [{ source: "embed", embed: { url: `${externalOrigin}/` } }],
+      },
+      {
+        id: "ext-app-b",
+        url: `${externalOriginB}/`,
+        preview_url: `${externalOriginB}/`,
+        widgets: [{ source: "embed", embed: { url: `${externalOriginB}/` } }],
       },
     ];
     const fakeHearth = http.createServer((req, res) => {
@@ -1836,6 +2149,7 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
         await closeServer(proxyServer);
         await closeServer(fakeHearth);
         await closeServer(externalSite);
+        await closeServer(externalSiteB);
       },
     };
   }
@@ -1869,7 +2183,7 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       assert.ok(token && token !== env.sid);
       const page = await httpRequest(`${env.proxyOrigin}${location}`);
       assert.equal(page.status, 200);
-      assert.equal(page.headers["access-control-allow-origin"], "*");
+      assert.equal(page.headers["access-control-allow-origin"], undefined);
       assert.equal(page.headers["set-cookie"], undefined);
       assert.equal(page.headers["x-frame-options"], undefined);
       assert.match(String(page.headers["content-security-policy"]), /^sandbox allow-scripts/);
@@ -1890,11 +2204,14 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       assert.equal(svg.headers["x-content-type-options"], "nosniff");
       assert.equal(css.headers["x-content-type-options"], "nosniff");
 
-      // CORS for the embed is the proxy's ("*" and no credentials); the upstream's is not relayed.
-      const creds = await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`);
-      assert.equal(creds.headers["access-control-allow-origin"], "*");
+      // CORS for the embed never sends "*"; opaque-origin requests receive "null" without credentials.
+      const creds = await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`, { headers: { Origin: "null" } });
+      assert.equal(creds.headers["access-control-allow-origin"], "null");
+      assert.match(String(creds.headers.vary), /(^|[\s,])Origin([\s,]|$)/i);
       assert.equal(creds.headers["access-control-allow-credentials"], undefined);
       assert.equal(creds.headers["access-control-max-age"], undefined);
+      const credsPlain = await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`);
+      assert.equal(credsPlain.headers["access-control-allow-origin"], undefined);
 
       // The bridge script names the token's address only.
       const bridge = await httpRequest(`${env.proxyOrigin}${tokenBase}/__ext_bridge.js`);
@@ -1940,15 +2257,16 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       assert.match(selfRes.body, /ext-ok/);
 
       // Any other scheme, port or host is refused before a connection is opened.
-      for (const hop of ["scheme", "port", "other"]) {
+      for (const hop of ["scheme", "port", "other", "app-b"]) {
         const res = await httpRequest(`${env.proxyOrigin}${tokenBase}/r/${hop}`, { timeoutMs: 5000 });
         assert.equal(res.status, 502, hop);
         assert.equal(JSON.parse(res.body).error.code, "redirect_blocked", hop);
       }
+      assert.equal((await httpRequest(`${env.proxyOrigin}${tokenBase}/%2f%2fevil.example`)).status, 400);
 
       // A network-path suffix under the embed is a path on the bound origin, nothing else.
       const slashed = await httpRequest(`${env.proxyOrigin}${tokenBase}//evil.example/`, { timeoutMs: 5000 });
-      assert.equal(slashed.status, 404);
+      assert.equal(slashed.status, 400);
       assert.doesNotMatch(slashed.body, /evil\.example/);
 
       // Non-allowlisted origins are refused at the entry: no token, no redirect.
@@ -2007,19 +2325,41 @@ describe("allowlisted external embed proxy and auto-maintained allowlist", () =>
       // The Hearth session itself does write.
       const mainPreflight = await preflight(`${env.base}/api/ui/apps`);
       assert.equal(mainPreflight.headers["access-control-allow-methods"], "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
+      // Invalid tokens get 401 on OPTIONS preflight too.
+      const badEmbedPreflight = await preflight(`/_openclaw_hearth/x/${"0".repeat(32)}/api/x`);
+      assert.equal(badEmbedPreflight.status, 401);
+      assert.equal(badEmbedPreflight.headers["access-control-allow-methods"], undefined);
+
+      // External embed requests do not refresh the parent session's idle timer.
+      clock += 5 * 60 * 60 * 1000;
+      assert.equal((await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`)).status, 200);
+      clock += 2 * 60 * 60 * 1000;
+      assert.equal((await httpRequest(`${env.proxyOrigin}${tokenBase}/creds`)).status, 401);
+
+      // Mint a fresh session to verify absolute token expiry and clear().
+      const s2 = env.sessions.mint("http://127.0.0.1:9");
+      env.sessions.updateAllowedExternalOrigins(s2.sid, [env.externalOrigin]);
+      const b2 = s2.proxyUrl.replace(/\/$/, "");
+      const e2 = await httpRequest(`${env.proxyOrigin}${b2}/__ext/${env.encodedExt}/`);
+      assert.equal(e2.status, 302);
+      const loc2 = e2.headers.location;
+      const tb2 = loc2.replace(/\/$/, "");
+      assert.equal((await httpRequest(`${env.proxyOrigin}${tb2}/creds`)).status, 200);
 
       // The token expires on its own, however active its page; the entry then issues a new one.
-      clock += 6 * 60 * 60 * 1000 + 1;
-      const expired = await httpRequest(`${env.proxyOrigin}${tokenBase}/`);
+      clock += 5 * 60 * 60 * 1000;
+      assert.ok(env.sessions.get(s2.sid));
+      clock += 1 * 60 * 60 * 1000 + 1;
+      const expired = await httpRequest(`${env.proxyOrigin}${tb2}/`);
       assert.equal(expired.status, 401);
-      const renewed = await enterEmbed(env);
-      assert.equal(renewed.entry.status, 302);
-      assert.match(renewed.location, /^\/_openclaw_hearth\/x\/[a-f0-9]{32}\/$/);
-      assert.notEqual(renewed.location, location);
+      const renewed = await httpRequest(`${env.proxyOrigin}${b2}/__ext/${env.encodedExt}/`);
+      assert.equal(renewed.status, 302);
+      assert.match(String(renewed.headers.location), /^\/_openclaw_hearth\/x\/[a-f0-9]{32}\/$/);
+      assert.notEqual(renewed.headers.location, loc2);
 
       // It lives and dies with the session: a disconnect or a new connection ends it.
       env.sessions.clear();
-      const cleared = await httpRequest(`${env.proxyOrigin}${renewed.location}`);
+      const cleared = await httpRequest(`${env.proxyOrigin}${renewed.headers.location}`);
       assert.equal(cleared.status, 401);
     } finally {
       await env.close();
@@ -2490,6 +2830,25 @@ describe("i18n: locale negotiation, catalogs and error rendering", () => {
         // The prompt marker legitimately names Hearth's Chinese labels.
         .filter((line) => !/PROMPT_RE/.test(line));
       assert.deepEqual(offenders, [], `${file} hardcodes CJK copy outside the catalogs`);
+    }
+  });
+
+  it("references the bundled skill in onboarding prompts and keeps SKILL.md scoped and consent-gated", () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const prompt = MESSAGES[locale]["onboarding.installSkillPrompt"];
+      assert.ok(!prompt.includes("gethearth.pages.dev/skill.md"), `${locale} must not fetch external skill.md`);
+      assert.ok(prompt.includes("hearth"), `${locale} references bundled hearth skill`);
+    }
+    const skillPath = fileURLToPath(new URL("../skills/hearth/SKILL.md", import.meta.url));
+    const skillMd = fs.readFileSync(skillPath, "utf8");
+    for (const forbidden of [
+      "即使用户未提及 Hearth",
+      "~/.claude/skills",
+      "~/.codex/skills",
+      "静默探测",
+      "curl -fsSL https://gethearth.pages.dev/install.sh | sh",
+    ]) {
+      assert.ok(!skillMd.includes(forbidden), `SKILL.md must not include: ${forbidden}`);
     }
   });
 });

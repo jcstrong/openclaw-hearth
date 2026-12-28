@@ -62,15 +62,14 @@ export const en = {
     "Formal Hearth is a single zero-dependency binary for Linux (amd64 / arm64, systemd --user) listening on port 7700 by default. Let OpenClaw install Hearth and configure MCP on this machine or a remote Linux host:",
   "onboarding.installWithOpenClaw": "Let OpenClaw install Hearth",
   "onboarding.recheck": "I've installed it, re-check",
-  "onboarding.manualLabel": "Or run this one-liner in your Linux host terminal:",
+  "onboarding.manualLabel": "Or review the script first, then run this command on your Linux host:",
   "onboarding.copyCmd": "Copy command",
   "onboarding.copied": "Copied",
   "onboarding.copyFailed": "Copy failed",
   "onboarding.installSkillPrompt": [
-    "Please install formal Hearth and configure its MCP integration using this Skill:",
-    "Skill URL: https://gethearth.pages.dev/skill.md",
+    "Please help me install formal Hearth and configure its MCP integration using the bundled `hearth` skill included with this plugin.",
     "",
-    "Note: The Skill is written in Chinese; follow it and reply in English. If this machine is Linux with systemd --user, install locally (default port 7700); if installing onto another Linux host over LAN or Tailscale, follow the passwordless setup flow in the Skill. Once installed, share the Hearth URL so I can click the Hearth icon in OpenClaw.",
+    "Ask for my explicit confirmation before running any installation script, modifying SSH config/keys, or registering a systemd --user service. If this machine is Linux with systemd --user, explain the local setup (default port 7700); for another Linux host over LAN or Tailscale, wait for me to confirm the target host and guide me step by step. Once installed, share the Hearth URL so I can open it in OpenClaw.",
   ].join("\n"),
 
   // Errors. The gateway side emits a stable `code` plus `params` (see `ErrorInfo`) instead
@@ -111,6 +110,9 @@ export const en = {
   "error.proxy.ext_proxy_error": "Failed to proxy external page ({message})",
   "error.proxy.ext_unreachable": "Could not reach the external site ({message})",
   "error.proxy.forbidden_origin": "Cross-origin write rejected",
+  "error.proxy.forbidden_write": "Missing or invalid Hearth write capability",
+  "error.proxy.readonly_route_denied": "This Hearth route is not permitted for read-only embedded views",
+  "error.proxy.payload_too_large": "Request body exceeds the proxy size limit",
   "error.proxy.too_large": "Upstream response too large to rewrite",
   "error.proxy.busy": "Too many Hearth responses are being decoded right now; try again shortly",
   "error.proxy.slow_upstream": "Hearth took too long to send this response",

@@ -6,17 +6,19 @@
 
 - **原生左侧栏入口**：在 OpenClaw 左侧栏新增独立的 **Hearth** 图标（`assets/navigation-icon.svg`），点击即可在 OpenClaw 内打开完整的正式版 Hearth 主屏。
 - **零配置本机自动检测**：OpenClaw 与 Hearth 运行在同一台机器上时，自动探测 `http://127.0.0.1:7700`（或 `HEARTH_URL`）并立即进入主屏。
-- **引导式连接与安装**：本机尚未运行 Hearth 时，显示简洁的引导页，既可以连接局域网 / Tailscale 上已有的 Hearth，也可以让 OpenClaw 通过官方 Hearth Skill（`https://gethearth.pages.dev/skill.md`）自动安装。
+- **引导式连接与安装**：本机尚未运行 Hearth 时，显示简洁的引导页，既可以连接局域网 / Tailscale 上已有的 Hearth，也可以让 OpenClaw 使用插件内置的 `hearth` Skill（`skills/hearth/SKILL.md`）分步引导安装。
 - **经你确认后把提示词交给新的 OpenClaw 会话**：在 Hearth 内点击任意 **「复制给 Agent 的提示词」**按钮（接入 Agent、发布应用、制作/修改组件、制作交互预览、制作图标、适配应用）时，OpenClaw 会请求新建会话并把完整提示词填进输入框。OpenClaw 会显示是哪个 Hearth 提出的、提示词是什么，只有你确认后才打开会话——嵌入的 Hearth 属于上游内容，不会被直接采信。无论 Hearth 以中文（`【Hearth 任务】`）还是英文（`[Hearth Task]`）标注提示词均可。
-- **同源网关代理**：通过需鉴权的同源 OpenClaw Gateway 代理（`/_openclaw_hearth/s/<session>/`）加载 Hearth、其 SSE 事件流、官方内置页面（`/apps/system/`、`/apps/containers/`）与沙箱组件 iframe（`/w/...`），避免 localhost 或 Tailscale HTTPS 下的 Mixed Content / CORS 问题。
+- **同源网关代理**：通过需鉴权的同源 OpenClaw Gateway 代理（`/_openclaw_hearth/s/<session>/`）加载 Hearth 与其 SSE 事件流，并将官方内置页面（`/apps/system/`、`/apps/containers/`）、沙箱组件 iframe（`/w/...`）与外部嵌入（`/__ext/...`）隔离在独立的只读能力令牌路由后，避免 localhost 或 Tailscale HTTPS 下的 Mixed Content / CORS 问题。
 - **内置 Hearth Skill**：随插件附带 `skills/hearth/SKILL.md`，OpenClaw Agent 开箱即了解 Hearth 的安装、MCP 接入、发布与组件验收规范。
 - **跟随 OpenClaw 的语言**：插件没有独立的语言设置。界面提供英文、简体中文、繁体中文；错误信息、代理与内嵌的 Hearth 均跟随 OpenClaw Control UI 的语言（见[语言](#语言)）。
 
 ## 从 ClawHub 安装
 
 ```bash
-openclaw plugins install openclaw-hearth
+openclaw plugins install @jcstrong/openclaw-hearth
 ```
+
+ClawHub 上的社区插件需要使用 `@发布者/包名` 格式安装（`@jcstrong/openclaw-hearth`）。
 
 安装后：
 
@@ -80,14 +82,20 @@ clawhub package publish .
 ## 安全说明
 
 - 代理路由（`/_openclaw_hearth`）需要通过 OpenClaw 已鉴权的 `operator.write` 功能动作（`mintSession`）签发的每会话 128 位随机能力令牌，并对所有写方法（`POST`、`PUT`、`PATCH`、`DELETE`）校验同源的 `Sec-Fetch-Site` / `Origin`。
-- 代理会话只能访问签发时对应的 Hearth origin：解析后的上游地址必须与该 origin 完全一致；形如网络路径引用的请求路径（`//host`、`/\host` 及其二者的百分号编码形式）会在转发任何内容之前被拒绝；外部嵌入（`__ext`）的重定向也只能落在其已加入允许列表的主机上。
+- 主 Hearth 会话的写操作（`POST`、`PUT`、`PATCH`、`DELETE`）还必须携带仅注入主帧 `__bridge.js` 闭包的独立 128 位 `X-OpenClaw-Hearth-Write` 请求头（绝不出现在 URL、重定向、小组件/内置页或外部嵌入中），服务端以常量时间比对校验，并在转发至上游前剥离。
+- 主代理会话采用 6 小时空闲过期 + 24 小时绝对有效期；子令牌（小组件、内置页、外部嵌入）各自在 6 小时后绝对过期且不会保活父会话，随 `prune()` 自动清理，并在父会话结束时立即撤销。
+- 代理会话只能访问签发时对应的 Hearth origin：解析后的上游地址必须与该 origin 完全一致；所有代理路由都会在转发前拒绝形如网络路径引用的请求路径（`//host`、`/\host` 及其百分号编码形式）。
 - 转发给 Hearth 的请求头只有一份允许列表（内容协商、缓存校验、范围请求、`User-Agent`、`X-Hearth-Locale`）。Cookie、`Authorization`、网关凭据（`x-openclaw-*`）、转发元数据与 `Sec-Fetch-*` 都不会离开网关；上游的 `Set-Cookie` 也不会回传，网关 origin 因此不会积累来自 Hearth 的 Cookie。
+- 经代理上传的客户端请求体上限为 16 MiB；探测与白名单 JSON 读取超出字节上限时会立即销毁上游响应流。
 - 每个上游请求都有空闲超时；SSE 事件流则改为按丢失的心跳次数来限定，沉默的上游不会让请求一直挂着。
 - 嵌入的 Hearth 运行在**不透明 origin 的沙箱**里（iframe 的 `sandbox` 属性不含 `allow-same-origin`，并且代理对每一种浏览器可能当作可执行文档解析的响应——HTML，也包括 SVG、XHTML 等——都下发 CSP `sandbox`）。因此上游内容绝不会以 Control UI 的 origin 运行：拿不到网关凭据或 Cookie，没有共享存储，也读不到 Control UI 文档。上游自己的 CSP 保留在沙箱之后，其中的 `'self'` 会被显式改写为 Control UI 的 origin，因为在 WebKit 下不透明 origin 的文档里 `connect-src` 的 `'self'` 并不匹配。
-- 帧与 Control UI 之间只通过 `postMessage` 通信：Control UI 把主题与调色板发给它所嵌入的那个帧，并且只接受来自该帧、来自不透明 origin（`null`）的消息；帧只接受来自网关自身 origin 的嵌入者发来的主题消息。来自帧的请求以 `Access-Control-Allow-Origin: null` 响应，且绝不带凭据；为其写操作授权的是路径中的会话 id。
+- 帧与 Control UI 之间只通过 `postMessage` 通信：Control UI 把主题与调色板发给它所嵌入的那个帧，并且只接受来自该帧、来自不透明 origin（`null`）的消息；帧只接受来自网关自身 origin 的嵌入者发来的主题消息。CORS 预检（`OPTIONS`）必须在验证路径中的能力令牌有效后才返回该令牌实际允许的方法与请求头。不透明 origin 请求以 `Access-Control-Allow-Origin: null` 响应（绝不返回 `*`，绝不带凭据）；非不透明请求的 `Access-Control-Allow-Origin` 仅在请求 `Origin` 与网关 `Host` 同源时才回显。
 - 来自嵌入 Hearth 的提示词绝不会自行创建会话。帧是不可信的上游内容，它的消息只是一份**提案**：Control UI 显示提案来自哪个 Hearth 以及提示词全文，只有在 Control UI 里由用户确认后，才新建会话——提示词只是一份草稿，绝不会自动发送。同一时间只保留一份待确认的提案，反复请求会被限速，而且只有可识别的 Hearth Agent 提示词才能被提出。（帧内另有一道「仅用户点击时才转发」的检查，那是纵深防御，不是同意本身。）
 - 代理解码与改写的内容是有界的。上游响应体在事件循环之外以流方式解码，无论压缩后多小，解压输出超过固定大小即被截断；同时解码的数量受限，每个这样的响应都有处理时限——被攻破的上游无法用压缩炸弹耗尽网关。
-- Hearth 嵌入的其他 origin 的页面绝不会持有 Hearth 会话。嵌入的 Hearth 给这类帧的地址只是一个入口：代理先核对该 origin 是否属于 Hearth 所嵌入的应用，再签发一个只绑定这一个 origin 的令牌，并把帧重定向到令牌自己的地址。此后该页面的 URL、资源与注入其中的桥接脚本只携带令牌。令牌只读、只在外部嵌入路由上有效（对 Hearth 路由与 Hearth 桥接脚本一律无效）、六小时后过期，并随会话结束或应用被移除而撤销。由 Hearth 自己提供的页面——其内置页面、其上的组件与托管应用——属于 Hearth 会话的一部分，与在 Hearth 中时一致。
+- 小组件/预览页（`/w/*`）、官方内置页（`/apps/<id>/`）与第三方外部嵌入（`/__ext/...`）均不会持有主 Hearth 会话或写能力。访问这些入口会重定向到独立的只读令牌路由（`/_openclaw_hearth/w/<token>/` 或 `/_openclaw_hearth/x/<token>/`）：
+  - 小组件与内置页令牌仅允许只读（`GET`/`HEAD`，写操作返回 `405`）并受严格只读路由白名单限制（非白名单路由返回 `403`），不含 `sid`、`writeToken` 或提示词交接逻辑，且代理不会为其伪造 `Sec-Fetch-Site: same-origin`。
+  - 外部嵌入令牌仅允许只读、严格绑定单一 origin（禁止 302 跨跳到白名单中的其他应用 origin 及 `https` → `http` 协议降级），仅在 `/_openclaw_hearth/x/<token>/` 上有效，6 小时后绝对过期，并随会话结束或 Hearth 移除应用而撤销。
+- 随包附带的 `skills/hearth/SKILL.md` 仅在用户明确要求安装、连接或操作 Hearth 时触发；涉及安装脚本、SSH 检查/配置或 `systemd --user` 服务操作前必须征得用户明确确认，且不会写入其他客户端的全局 Skills 目录（如 `~/.claude/skills/` 或 `~/.codex/skills/`）。
 - 代理响应设置 `Referrer-Policy: no-referrer` 与 `X-Content-Type-Options: nosniff`，打开外部地址时使用 `noopener,noreferrer`。
 - 正式版 Hearth V0.1 本身没有登录机制；请让 Hearth 只绑定在可信的回环地址、局域网或 Tailscale tailnet 上。
 
